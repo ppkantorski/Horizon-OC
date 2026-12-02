@@ -63,7 +63,7 @@ namespace clockManager {
     // this DVFS mode. HandleFreqReset(MEM) runs on every SetClocks without a RAM override, but
     // the reset is needed once per return to stock (repeated, it re-wrote PCV's table on every
     // settings change). Cleared by a RAM override, an app / profile change and on / off.
-    // (Upstream's didHijackPcv meant the same, but was passed by value.)
+    // (Upstream's didHijackPcv looked like the same guard, but was dead code: passed by value.)
     bool s_memResetDone = false;
     u32  s_memResetMode = 0;
 
@@ -335,9 +335,9 @@ namespace clockManager {
     }
 
     // Makes PCV re-read the GPU voltage table at hz: a real rate change (to the neighbouring
-    // table step) and back, since PCV can leave a same-rate request alone. Never through ~0u,
-    // which jumps to the top of PCV's table (above the profile cap and any tested clock) and can
-    // leave PCV in an invalid state (2162-0002, see PrepareForShutdown).
+    // table step) and back, since PCV can leave a same-rate request alone. Never through ~0u:
+    // clkrst caps it to the highest GPU clock in its frequency table, so the GPU briefly runs
+    // above the profile cap and any tested clock, which can be unstable (more so with RAM OC).
     static void BounceGpu(u32 hz)
     {
         if (!hz)
@@ -1020,9 +1020,9 @@ namespace clockManager {
         //
         //   3. ResetToStockGpu() — bounces the GPU clock so PCV picks up
         //      the restored table. NOTE: never SetHz(GPU, ~0u) (no path
-        //      uses it now, see BounceGpu): it jumps to the top of PCV's
-        //      table and, with apm lookups in between, leaves PCV in an
-        //      invalid state long enough to abort with 2162-0002.
+        //      uses it now, see BounceGpu): clkrst caps it to the highest
+        //      GPU clock in its frequency table, above the profile cap and
+        //      any tested clock, which can be unstable.
         //
         // Skipping step 1 (the original v6 bug) caused PCV abort 2162-0002
         // whenever a user toggled the sysmodule off while RAM OC was active:
