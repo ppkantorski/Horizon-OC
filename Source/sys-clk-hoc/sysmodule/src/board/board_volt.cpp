@@ -173,16 +173,18 @@ namespace board {
         EXTREME_TABLE = 4,
     };
     */
+    // Extreme table: 2091 MHz (upstream fix, Nov 2026; was 1581 MHz)
     u32 CalculateTbreak(u32 table) {
         if (GetSocType() == HocClkSocType_Erista) {
             return 1581000000;
         } else {
             switch (table) {
                 case 1 ... 2:
-                case 4:
                     return 1581000000;
                 case 3:
                     return 1683000000;
+                case 4:
+                    return 2091000000;
                 default:
                     return 1581000000;
             }
