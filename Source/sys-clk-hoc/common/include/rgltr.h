@@ -34,5 +34,5 @@ void rgltrCloseSession(RgltrSession* session);
 Result rgltrGetVoltage(RgltrSession* session, u32 *out_volt);
 Result rgltrGetPowerModuleNumLimit(u32 *out);
 Result rgltrGetVoltageEnabled(RgltrSession* session, u32 *out);
-Result rgltrRequestVoltage(RgltrSession* session, u32 microvolt);
+Result rgltrRequestVoltage(RgltrSession* session, s32 min_uv, s32 max_uv);
 Result rgltrCancelVoltageRequest(RgltrSession* session);

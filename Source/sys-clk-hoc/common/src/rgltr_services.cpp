@@ -53,8 +53,10 @@ Result rgltrGetVoltage(RgltrSession* session, u32* out_volt) {
     return rc;
 }
 
-Result rgltrRequestVoltage(RgltrSession* session, u32 microvolt) {
-    return serviceDispatchIn(&session->s, 5, microvolt);
+// RequestVoltageInMicroVolt(s32 min_uv, s32 max_uv): min == max for an exact voltage
+Result rgltrRequestVoltage(RgltrSession* session, s32 min_uv, s32 max_uv) {
+    const struct { s32 min_uv; s32 max_uv; } in = { min_uv, max_uv };
+    return serviceDispatchIn(&session->s, 5, in);
 }
 
 Result rgltrCancelVoltageRequest(RgltrSession* session) {
