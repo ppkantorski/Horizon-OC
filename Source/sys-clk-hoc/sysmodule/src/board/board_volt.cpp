@@ -29,6 +29,8 @@
 #include "board_freq.hpp"
 #include "board_volt.hpp"
 #include "../file_utils.hpp"
+#include "../config.hpp"
+#include "../kip.hpp"
 
 namespace board {
 
@@ -226,6 +228,30 @@ namespace board {
         PcvPowerDomainId_Max77812_Dram = 0x3A000005, // vddq
     } PowerDomainId;
     */
+    // Display rail (MAX77620 LDO0) through PCV's regulator service, not a raw I2C write: PCV
+    // writes it with its own settle time and keeps its cached voltage right. The session is
+    // closed right after, which drops the request: nothing else requests LDO0 after PCV's init,
+    // so the rail stays, and no request is held that could conflict with the system's. PCV only
+    // takes LDO0's 800-1200 mV range, so above that (or if rgltr fails) it's written over I2C.
+    void SetDisplayVoltage(u32 mv) {
+        const s32 uv = (s32)I2c_BuckConverter_MultiplierToMvOut(&I2c_Display,
+            I2c_BuckConverter_MvOutToMultiplier(&I2c_Display, mv)) * 1000;
+        RgltrSession s;
+        Result rc = rgltrOpenSession(&s, PcvPowerDomainId_Max77620_Ldo0);
+        if (R_SUCCEEDED(rc)) {
+            rc = rgltrRequestVoltage(&s, uv, uv);
+            rgltrCloseSession(&s);
+        }
+        if (R_SUCCEEDED(rc)) {
+#ifdef ENABLE_LOGGING
+            fileUtils::LogLine("[display] LDO0 -> %d uV (rgltr), now %u uV", uv, I2c_BuckConverter_GetUvOut(&I2c_Display));
+#endif
+            return;
+        }
+        fileUtils::LogLine("[display] LDO0 rgltr request failed (0x%x) -> I2C write %u mV", rc, mv);
+        I2c_BuckConverter_SetMvOut(&I2c_Display, mv);
+    }
+
     u32 GetVoltage(HocClkVoltage voltage) {
         u32 out = 0;
         BatteryChargeInfo info;
@@ -627,6 +653,254 @@ namespace board {
         }
 
         return baseVolt;
+    }
+
+    /* ------------------------------------------------------------------------------------
+     * CPU RAM-OC DVFS (Mariko), ported from upstream hoc-clk (board_volt.cpp, Nov 2026).
+     * A RAM overclock needs a higher CPU minimum voltage: below it the console can hang
+     * under load (e.g. a large GPU clock jump in game with the CPU at a low clock). The
+     * CL-DVFS LUT (index -> PMIC code) is floored to GetMinimumCpuVmin: the entries below
+     * are raised, the now duplicate low entries stripped and the gaps re-filled by
+     * interpolation, so the DFLL keeps its resolution. Restored from the copy taken at init.
+     * ----------------------------------------------------------------------------------*/
+    namespace {
+        constexpr u32 CL_DVFS_LUT_TABLE_0 = 0x200;
+        constexpr u32 MaxLutSize = 64;      // 64 with the HOC KIP's LUT patch, else 33
+        constexpr u32 PmicVmin   = 250;     // MAX77812: 250 mV + 5 mV per code
+        constexpr u32 PmicStep   = 5;
+        constexpr u32 OfficialLowVmin  = 620;
+        constexpr u32 OfficialHighVmin = 850;
+        u32 LutSize = 33;
+
+        struct {
+            volatile u32 *lut = nullptr;
+            u32 table[MaxLutSize] = {};     // LUT as PCV wrote it
+            u32 applied[MaxLutSize] = {};   // LUT as last floored (checked after wake)
+            u32 lastVmin = 0;
+            bool initialized = false;
+        } cpuLut;
+
+        void CopyLut(volatile u32 *dst, const volatile u32 *src, u32 count) {
+            for (u32 i = 0; i < count; ++i)
+                dst[i] = src[i];
+            __asm__ volatile("dsb sy" ::: "memory");
+        }
+
+        u32 GetLutCode(u32 mv) {
+            return mv <= PmicVmin ? 0 : (mv - PmicVmin) / PmicStep;
+        }
+
+        u32 GetCpuSpeedoBracket() {
+            const u16 speedo = GetFuseData()->cpuSpeedo;
+            if (speedo >= 1751 && speedo <= 1800) return 0;
+            if (speedo >= 1701 && speedo <= 1750) return 1;
+            if (speedo >= 1651 && speedo <= 1700) return 2;
+            if (speedo >= 1601 && speedo <= 1650) return 3;
+            if (speedo >= 1551 && speedo <= 1600) return 4;
+            if (speedo >= 1501 && speedo <= 1550) return 5;
+            return 6;   // 1451-1500 and anything else: the most voltage
+        }
+
+        // The DFLL only moves the voltage on a frequency request: a high one (capped by PCV)
+        // for 5 ms, then back.
+        void UnstuckFreqWar() {
+            const u32 hz = GetHz(HocClkModule_CPU);
+            SetHz(HocClkModule_CPU, 1963000000);
+            svcSleepThread(5'000'000);
+            SetHz(HocClkModule_CPU, hz);
+        }
+
+        // PCV applies its low / high CPU vmin (below / above tbreak) as the LUT index in
+        // CL_DVFS_OUTPUT_CFG.min, not in the LUT. After a LUT rewrite the index is set again:
+        // the first entry at or above the vmin.
+        void AdjustMinLutIndex() {
+            const u32 tbreak = CalculateTbreak(config::GetConfigValue(KipConfigValue_tableConf));
+            u32 vminMv;
+            if (GetHz(HocClkModule_CPU) >= tbreak)
+                vminMv = kip::marikoCpuHighVmin ? kip::marikoCpuHighVmin : OfficialHighVmin;
+            else
+                vminMv = kip::marikoCpuLowVmin ? kip::marikoCpuLowVmin : OfficialLowVmin;
+            const u32 targetCode = vminMv <= PmicVmin ? 0 : (vminMv - PmicVmin + PmicStep - 1) / PmicStep;
+
+            u32 minIndex = LutSize - 1;
+            u32 bestCode = 0xFFFFFFFF;
+            for (u32 i = 0; i < LutSize; ++i) {
+                const u32 code = cpuLut.lut[i] & 0xFF;
+                if (code == targetCode) {
+                    minIndex = i;
+                    break;
+                }
+                if (code > targetCode && code < bestCode) {
+                    bestCode = code;
+                    minIndex = i;
+                }
+            }
+            if (minIndex > 31)
+                minIndex = 31;
+
+            volatile u32 *reg = reinterpret_cast<volatile u32 *>(cldvfs + CL_DVFS_OUTPUT_CFG_0);
+            *reg = (*reg & ~(0x3Fu << 8)) | (minIndex << 8);   // OUTPUT_CFG.min (bits 8-13)
+            static_cast<void>(*reg);
+        }
+
+        void RestoreCpuLut() {
+            cpuLut.lastVmin = 0;
+            CopyLut(cpuLut.lut, cpuLut.table, LutSize);
+            // twice: the CPU clock can cross tbreak (high / low vmin) in UnstuckFreqWar
+            AdjustMinLutIndex();
+            UnstuckFreqWar();
+            AdjustMinLutIndex();
+        }
+
+        u32 FloorLutTable(u32 *lut, u32 minCode) {
+            u32 floored = 0;
+            while (floored < LutSize && lut[floored] < minCode)
+                lut[floored++] = minCode;
+            return floored;
+        }
+
+        u32 StripRedundantLutEntries(u32 *lut, u32 redundant) {
+            const u32 count = LutSize - redundant;
+            std::memmove(lut, lut + redundant, sizeof(u32) * count);
+            return count;
+        }
+
+        // Splits the largest steps (midpoint) until the table is full again
+        u32 SplitAndInterpolateDeltas(u32 *lut, u32 validCount) {
+            while (validCount < LutSize) {
+                u32 biggestDelta = 0;
+                u32 upperIdx = 0;
+                for (u32 i = 0; i + 1 < validCount; ++i) {
+                    const u32 delta = lut[i + 1] - lut[i];
+                    if (delta > biggestDelta) {
+                        biggestDelta = delta;
+                        upperIdx = i + 1;
+                    }
+                }
+                if (biggestDelta < 2)
+                    break;
+                const u32 mid = lut[upperIdx - 1] + (lut[upperIdx] - lut[upperIdx - 1]) / 2;
+                std::memmove(lut + upperIdx + 1, lut + upperIdx, (validCount - upperIdx) * sizeof(u32));
+                lut[upperIdx] = mid;
+                ++validCount;
+            }
+            return validCount;
+        }
+
+        void PadLutTail(u32 *lut, u32 validCount) {
+            if (!validCount)
+                return;
+            for (u32 i = validCount; i < LutSize; ++i)
+                lut[i] = lut[validCount - 1];
+        }
+    }
+
+    // Mariko only. The LUT size follows CL_DVFS_OUTPUT_CFG.max (63 with the HOC KIP's
+    // 64-entry LUT, 32 or below with stock PCV's 33).
+    void InitializeCpuLut() {
+        if (GetSocType() != HocClkSocType_Mariko || !cldvfs)
+            return;
+
+        const u32 cfg = *reinterpret_cast<volatile u32 *>(cldvfs + CL_DVFS_OUTPUT_CFG_0);
+        const u32 maxIndex = (cfg >> 16) & 0x3F;   // OUTPUT_CFG.max (bits 16-21)
+        LutSize = maxIndex + 1 > 33 ? maxIndex + 1 : 33;
+        if (LutSize > MaxLutSize)
+            LutSize = MaxLutSize;
+
+        cpuLut.lut = reinterpret_cast<volatile u32 *>(cldvfs + CL_DVFS_LUT_TABLE_0);
+        CopyLut(cpuLut.table, cpuLut.lut, LutSize);
+        cpuLut.initialized = true;
+
+        fileUtils::LogLine("[dvfs] CPU LUT: %u entries, %u-%u mV, OUTPUT_CFG 0x%08x, CPU speedo %u (bracket %u)",
+            LutSize, cpuLut.table[0] * PmicStep + PmicVmin, cpuLut.table[LutSize - 1] * PmicStep + PmicVmin, cfg,
+            GetFuseData()->cpuSpeedo, GetCpuSpeedoBracket());
+    }
+
+    // Minimum CPU voltage for a RAM clock (upstream's table by CPU speedo bracket). 0 at or
+    // below 1600 MHz (stock RAM: no floor).
+    u32 GetMinimumCpuVmin(u32 freqMhz) {
+        struct CpuVminEntry {
+            u32 freq;
+            u32 volt;
+        };
+        static const CpuVminEntry cpuVminRamTable[7][12] = {
+            { {1866, 550}, {1996, 560}, {2133, 570}, {2400, 580}, {2533, 590}, {2666, 600}, {2800, 610}, {2933, 620}, {3066, 630}, {3200, 640}, {3333, 660}, {3466, 680} },  // Bracket 0 (Speedo 1751-1800)
+            { {1866, 555}, {1996, 565}, {2133, 575}, {2400, 585}, {2533, 595}, {2666, 605}, {2800, 615}, {2933, 625}, {3066, 635}, {3200, 645}, {3333, 665}, {3466, 685} },  // Bracket 1 (Speedo 1701-1750)
+            { {1866, 560}, {1996, 570}, {2133, 580}, {2400, 590}, {2533, 600}, {2666, 610}, {2800, 620}, {2933, 630}, {3066, 640}, {3200, 650}, {3333, 670}, {3466, 690} },  // Bracket 2 (Speedo 1651-1700)
+            { {1866, 565}, {1996, 575}, {2133, 585}, {2400, 595}, {2533, 605}, {2666, 615}, {2800, 625}, {2933, 635}, {3066, 645}, {3200, 655}, {3333, 675}, {3466, 695} },  // Bracket 3 (Speedo 1601-1650)
+            { {1866, 570}, {1996, 580}, {2133, 590}, {2400, 600}, {2533, 610}, {2666, 620}, {2800, 630}, {2933, 640}, {3066, 650}, {3200, 660}, {3333, 680}, {3466, 700} },  // Bracket 4 (Speedo 1551-1600)
+            { {1866, 575}, {1996, 585}, {2133, 595}, {2400, 605}, {2533, 615}, {2666, 625}, {2800, 635}, {2933, 645}, {3066, 655}, {3200, 665}, {3333, 685}, {3466, 705} },  // Bracket 5 (Speedo 1501-1550)
+            { {1866, 580}, {1996, 590}, {2133, 600}, {2400, 610}, {2533, 620}, {2666, 630}, {2800, 640}, {2933, 650}, {3066, 660}, {3200, 670}, {3333, 690}, {3466, 710} },  // Bracket 6 (Speedo 1451-1500)
+        };
+
+        if (freqMhz <= 1600)
+            return 0;
+
+        const auto &entries = cpuVminRamTable[GetCpuSpeedoBracket()];
+        u32 volt = entries[std::size(entries) - 1].volt;
+        for (const auto &entry : entries) {
+            if (freqMhz <= entry.freq) {
+                volt = entry.volt;
+                break;
+            }
+        }
+        return volt;
+    }
+
+    // Floors the CPU LUT to vmin (mV); 0 restores PCV's LUT. Skipped when vmin is already
+    // applied, unless forced.
+    void ApplyCpuMinVolt(u32 vmin, bool force) {
+        if (!cpuLut.initialized)
+            return;
+        if (!force && vmin == cpuLut.lastVmin)
+            return;
+
+        fileUtils::LogLine("[dvfs] CPU vmin %u mV%s", vmin, force ? " (forced)" : "");
+
+        if (vmin == 0) {
+            RestoreCpuLut();
+            return;
+        }
+
+        u32 tmpLut[MaxLutSize];
+        std::memcpy(tmpLut, cpuLut.table, sizeof(tmpLut));
+
+        const u32 minCode = std::min(GetLutCode(vmin), tmpLut[LutSize - 1]);
+        const u32 floored = FloorLutTable(tmpLut, minCode);
+        if (floored == 0) {   // the whole LUT is already at or above vmin: PCV's LUT as is
+            if (cpuLut.lastVmin)
+                RestoreCpuLut();
+            std::memcpy(cpuLut.applied, cpuLut.table, sizeof(cpuLut.applied));
+            cpuLut.lastVmin = vmin;
+            return;
+        }
+
+        u32 redundant = floored - 1;
+        if (floored < LutSize && tmpLut[floored] == minCode)
+            redundant = floored;
+
+        u32 valid = StripRedundantLutEntries(tmpLut, redundant);
+        valid = SplitAndInterpolateDeltas(tmpLut, valid);
+        PadLutTail(tmpLut, valid);
+
+        CopyLut(cpuLut.lut, tmpLut, LutSize);
+        std::memcpy(cpuLut.applied, tmpLut, sizeof(cpuLut.applied));
+        AdjustMinLutIndex();
+        UnstuckFreqWar();
+        cpuLut.lastVmin = vmin;
+    }
+
+    // A floored LUT is rewritten by PCV when the DFLL is set up again (wake): applied again.
+    void CheckCpuMinVolt() {
+        if (!cpuLut.initialized || !cpuLut.lastVmin)
+            return;
+        for (u32 i = 0; i < LutSize; ++i) {
+            if (cpuLut.lut[i] != cpuLut.applied[i]) {
+                fileUtils::LogLine("[dvfs] CPU LUT reset by PCV, CPU vmin %u mV applied again", cpuLut.lastVmin);
+                ApplyCpuMinVolt(cpuLut.lastVmin, true);
+                return;
+            }
+        }
     }
 
 }

@@ -46,9 +46,14 @@ namespace board {
     void CacheDfllData();
     u32 CalculateTbreak(u32 table);
     u32 GetVoltage(HocClkVoltage voltage);
+    void SetDisplayVoltage(u32 mv);
     void CacheGpuVoltTable();
     void PcvHijackGpuVolts(u32 vmin);
     void SyncGpuVoltTable(s32 offsetMv, u32 dvfsFloor);
     u32 GetMinimumGpuVmin(u32 freqMhz, u32 bracket);
+    void InitializeCpuLut();
+    u32 GetMinimumCpuVmin(u32 freqMhz);
+    void ApplyCpuMinVolt(u32 vmin, bool force);
+    void CheckCpuMinVolt();
 
 }

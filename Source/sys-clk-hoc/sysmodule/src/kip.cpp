@@ -49,6 +49,8 @@
 namespace kip {
 
     bool kipAvailable = false;
+    u32 marikoCpuLowVmin = 0;
+    u32 marikoCpuHighVmin = 0;
 
     static constexpr const char* KIP_PATH = "sdmc:/atmosphere/kips/hoc.kip";
 
@@ -109,6 +111,8 @@ namespace kip {
         config::SetConfigValue(KipConfigValue_marikoCpuUVHigh, cust_get_mariko_cpu_uv_high(&table), true);
         config::SetConfigValue(KipConfigValue_tableConf,       cust_get_table_conf(&table),         true);
         config::SetConfigValue(KipConfigValue_marikoGpuUV,     cust_get_mariko_gpu_uv(&table),      true);
+        marikoCpuLowVmin  = cust_get_mariko_cpu_low_vmin(&table);    // CPU RAM-OC DVFS (LUT min index)
+        marikoCpuHighVmin = cust_get_mariko_cpu_high_vmin(&table);
 
         if (cust_get_cust_rev(&table) != HOC_CUST_REV_EXPECTED) {
             fileUtils::LogLine("[kip] WARNING: KIP cust rev %lu (kip version %lu) does not match the expected rev %u. "

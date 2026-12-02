@@ -270,22 +270,26 @@ namespace clockManager {
 
     void HandleMiscFeatures()
     {
+        // CPU RAM-OC floor still in the LUT (PCV sets the DFLL up again on wake). Every tick:
+        // a few MMIO reads, and RAM can be overclocked again right after wake.
+        board::CheckCpuMinVolt();
+
         static u32 tick = 0;
         if(++tick > 10) {
             tick = 0;
             if (config::GetConfigValue(HocClkConfigValue_BatteryChargeCurrent)) {
                 I2c_Bq24193_SetFastChargeCurrentLimit(config::GetConfigValue(HocClkConfigValue_BatteryChargeCurrent));
             }
-            // Display rail (MAX77620 LDO0): only written when it isn't at the configured
-            // voltage (in the register's 25 mV steps). Read back on every check, so a rail
-            // reset elsewhere (display re-init, wake) is still corrected; a failed read
-            // writes as before. Each write is an I2C round trip plus a 5 ms settle sleep.
+            // Display rail (MAX77620 LDO0): only set when it isn't at the configured voltage
+            // (in the register's 25 mV steps). Read back on every check, so a rail reset
+            // elsewhere (display re-init, wake) is still corrected; a failed read sets it as
+            // before. Set through PCV (board::SetDisplayVoltage), not a raw I2C write.
             {
                 const u32 displayMv = config::GetConfigValue(HocClkConfigValue_DisplayVoltage);
                 const u32 wantMv = I2c_BuckConverter_MultiplierToMvOut(&I2c_Display,
                     I2c_BuckConverter_MvOutToMultiplier(&I2c_Display, displayMv));
                 if (I2c_BuckConverter_GetMvOut(&I2c_Display) != wantMv)
-                    I2c_BuckConverter_SetMvOut(&I2c_Display, displayMv);
+                    board::SetDisplayVoltage(displayMv);
             }
 
             if(config::GetConfigValue(HocClkConfigValue_LiveCpuUv)) {
@@ -357,10 +361,25 @@ namespace clockManager {
         return !uv || uv + 10000 >= vminMv * 1000;
     }
 
-    // Raises the GPU rail to the floor for memTargetHz before the RAM clock goes up. False when
-    // it didn't get there: then the RAM clock stays where it is this tick (tried again next tick).
+    // CPU RAM-OC DVFS (Mariko): floors the CPU voltage for the RAM clock memHz (0 at or below
+    // 1600 MHz: PCV's LUT restored). With the GPU hijack DVFS mode (same switch) and a KIP.
+    static void SyncCpuVmin(u32 memHz)
+    {
+        if (board::GetSocType() != HocClkSocType_Mariko)
+            return;
+        u32 vmin = 0;
+        if (kip::kipAvailable && config::GetConfigValue(HocClkConfigValue_DVFSMode) == DVFSMode_Hijack)
+            vmin = board::GetMinimumCpuVmin(memHz / 1000000);
+        board::ApplyCpuMinVolt(vmin, false);
+    }
+
+    // Raises the CPU floor and the GPU rail for memTargetHz before the RAM clock goes up. False
+    // when the GPU rail didn't get there: then the RAM clock stays where it is this tick (tried
+    // again next tick).
     bool DVFSBeforeSet(u32 memTargetHz)
     {
+        SyncCpuVmin(memTargetHz);
+
         s32 dvfsOffset = config::GetConfigValue(HocClkConfigValue_DVFSOffset);
         // SyncGpuVoltTable applies max(original[i], rawFloor + offset) for every
         // table entry.  The offset shifts the floor (negative = lower floor, less
@@ -420,8 +439,9 @@ namespace clockManager {
         // PcvHijackGpuVolts(0) in DVFSReset/hasChanged still handles table restore.
         board::SyncGpuVoltTable(dvfsOffset, rawFloor);
 
-        // Lower the GPU rail AFTER the RAM clock went down.
+        // Lower the GPU rail AFTER the RAM clock went down, and the CPU floor.
         ReapplyGpuClock();
+        SyncCpuVmin(memTargetHz);
 
         fileUtils::LogLine("[dvfs] DVFSAfterSet: done");
     }
@@ -471,6 +491,7 @@ namespace clockManager {
 
     void DVFSReset()
     {
+        board::ApplyCpuMinVolt(0, false);   // CPU LUT restored (no-op when not floored)
         if (GpuVoltDvfsSoc() && config::GetConfigValue(HocClkConfigValue_DVFSMode) == DVFSMode_Hijack) {
             fileUtils::LogLine("[dvfs] DVFSReset: un-hijacking");
             board::PcvHijackGpuVolts(0);
@@ -795,6 +816,7 @@ namespace clockManager {
             // — the 300 ms sleep is for GPU voltage settling, not CPU stability.
             board::ResetToStockGpu();
             board::ResetToStockMem();
+            board::ApplyCpuMinVolt(0, false);
             if (GpuVoltDvfsSoc() && config::GetConfigValue(HocClkConfigValue_DVFSMode) == DVFSMode_Hijack) {
                 fileUtils::LogLine("[mgr] hasChanged: PcvHijackGpuVolts(0) + GPU reset");
                 board::PcvHijackGpuVolts(0);
@@ -944,6 +966,7 @@ namespace clockManager {
         // caps the GPU at 614.4 MHz and (when LiveCpuUv is on) zeroes the
         // DFLL tunings. Both can destabilise the SoC at high EMC frequencies.
         kip::GetKipData();
+        board::InitializeCpuLut();   // CPU RAM-OC DVFS: PCV's CPU LUT, before any floor
 
         board::FuseData *fuse = board::GetFuseData();
 
@@ -1041,6 +1064,7 @@ namespace clockManager {
             fileUtils::LogLine("[dvfs] PrepareForShutdown: bouncing GPU to apply restored table");
             board::ResetToStockGpu();
         }
+        board::ApplyCpuMinVolt(0, false);   // CPU LUT restored (RAM is on stock now)
     }
 
     void Exit()
@@ -1242,6 +1266,7 @@ namespace clockManager {
             // etc.) so OC clocks don't persist while the module is off.
             if (enabledChanged || contextOrConfigChanged) {
                 board::ResetToStock();
+                board::ApplyCpuMinVolt(0, false);
             }
         } else {
             // Enabled: apply configured clocks when (re-)enabled, on any

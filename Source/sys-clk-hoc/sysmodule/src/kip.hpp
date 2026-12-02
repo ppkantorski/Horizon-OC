@@ -30,6 +30,9 @@
 
 namespace kip {
     extern bool kipAvailable;
+    // Mariko CPU low / high vmin from the KIP in mV (0 = the official 620 / 850 mV)
+    extern u32 marikoCpuLowVmin;
+    extern u32 marikoCpuHighVmin;
 
     // CUST table revision this build is written for (Horizon OC 2.6.0 loader:
     // CUST_REV 7 / KIP_VERSION 260, same struct layout as 2.5.0 rev 6). Only used
