@@ -285,7 +285,15 @@ namespace board {
 
         DebugEventInfo debugEvent{};
 
-        /* Get all running processes. */
+        /* PCV's process directly (pm:dmnt is open once processManagement is up): only PCV is
+           attached, not every process before it in the list. */
+        u64 pcvPid = 0;
+        if (R_SUCCEEDED(pmdmntGetProcessId(&pcvPid, PcvID)) && pcvPid &&
+            R_SUCCEEDED(svcDebugActiveProcess(&handle, pcvPid)))
+            return handle;
+        handle = INVALID_HANDLE;
+
+        /* Else (at boot, before pm:dmnt is open): get all running processes. */
         Result resultGetProcessList = svcGetProcessList(&processCount, processIDList, std::size(processIDList));
         if (R_FAILED(resultGetProcessList)) {
             return INVALID_HANDLE;

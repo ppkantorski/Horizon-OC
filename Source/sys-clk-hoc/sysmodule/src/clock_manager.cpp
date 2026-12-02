@@ -59,6 +59,14 @@ namespace clockManager {
     LEvent gTickWakeEvent = {};
     s32  s_lastDvfsOffset = INT32_MIN; // sentinel: "never applied"
 
+    // RAM on stock: DVFSReset (GPU table restored, GPU clock re-applied) already ran for it, in
+    // this DVFS mode. HandleFreqReset(MEM) runs on every SetClocks without a RAM override, but
+    // the reset is needed once per return to stock (repeated, it re-wrote PCV's table on every
+    // settings change). Cleared by a RAM override, an app / profile change and on / off.
+    // (Upstream's didHijackPcv meant the same, but was passed by value.)
+    bool s_memResetDone = false;
+    u32  s_memResetMode = 0;
+
     // Boost-exit debounce.  Set to a future deadline when boost ends; while active,
     // SetClocks() skips the CPU module so the boost-clock holds during TotK-style
     // rapid APM pulse gaps.  Cleared to 0 the tick it expires, which also forces
@@ -268,7 +276,17 @@ namespace clockManager {
             if (config::GetConfigValue(HocClkConfigValue_BatteryChargeCurrent)) {
                 I2c_Bq24193_SetFastChargeCurrentLimit(config::GetConfigValue(HocClkConfigValue_BatteryChargeCurrent));
             }
-            I2c_BuckConverter_SetMvOut(&I2c_Display, config::GetConfigValue(HocClkConfigValue_DisplayVoltage));
+            // Display rail (MAX77620 LDO0): only written when it isn't at the configured
+            // voltage (in the register's 25 mV steps). Read back on every check, so a rail
+            // reset elsewhere (display re-init, wake) is still corrected; a failed read
+            // writes as before. Each write is an I2C round trip plus a 5 ms settle sleep.
+            {
+                const u32 displayMv = config::GetConfigValue(HocClkConfigValue_DisplayVoltage);
+                const u32 wantMv = I2c_BuckConverter_MultiplierToMvOut(&I2c_Display,
+                    I2c_BuckConverter_MvOutToMultiplier(&I2c_Display, displayMv));
+                if (I2c_BuckConverter_GetMvOut(&I2c_Display) != wantMv)
+                    I2c_BuckConverter_SetMvOut(&I2c_Display, displayMv);
+            }
 
             if(config::GetConfigValue(HocClkConfigValue_LiveCpuUv)) {
                 board::HandleCpuUv();
@@ -289,13 +307,65 @@ namespace clockManager {
         return soc == HocClkSocType_Mariko || soc == HocClkSocType_Erista;
     }
 
-    void DVFSBeforeSet(u32 memTargetHz)
+    // PCV only re-evaluates its voltage table on a GPU clock-rate change, so the
+    // current frequency is set again (same-freq -> same-freq still re-reads the table):
+    // PCV then moves the rail through its own regulator driver, with its ramp-timed
+    // settle. board::GetHz (live hardware read) so it also works with no GPU override
+    // (gContext.freqs[GPU] is 0 then); GetNearestHz snaps to a valid table entry.
+    static void ReapplyGpuClock()
+    {
+        u32 gpuHz = board::GetHz(HocClkModule_GPU);
+        if (gpuHz) {
+            u32 maxHz = GetMaxAllowedHz(HocClkModule_GPU, gContext.profile);
+            board::SetHz(HocClkModule_GPU, GetNearestHz(HocClkModule_GPU, gpuHz, maxHz));
+        }
+    }
+
+    // The GPU table entry next to hz: one step below (the lowest entry: one step above), so
+    // always a clock the table and the profile cap already allow. 0 when there is none.
+    static u32 GpuNeighbourHz(u32 hz)
+    {
+        const auto& t = gFreqTable[HocClkModule_GPU];
+        if (!hz || t.count < 2)
+            return 0;
+        u32 i = 0;
+        while (i + 1 < t.count && t.list[i] < hz)
+            i++;
+        return i > 0 ? t.list[i - 1] : t.list[1];
+    }
+
+    // Makes PCV re-read the GPU voltage table at hz: a real rate change (to the neighbouring
+    // table step) and back, since PCV can leave a same-rate request alone. Never through ~0u,
+    // which jumps to the top of PCV's table (above the profile cap and any tested clock) and can
+    // leave PCV in an invalid state (2162-0002, see PrepareForShutdown).
+    static void BounceGpu(u32 hz)
+    {
+        if (!hz)
+            return;
+        const u32 other = GpuNeighbourHz(hz);
+        if (other && other != hz)
+            board::SetHz(HocClkModule_GPU, other);
+        board::SetHz(HocClkModule_GPU, hz);
+    }
+
+    // The GPU rail is at the DVFS floor: within 10 mV (the regulators step 5 / 6.25 mV and PCV
+    // rounds to a step). Read only (Mariko: the buck converter's register, Erista: PCV's
+    // regulator service), never written. True when it can't be read (0), as 2.6.0 went on then.
+    static bool GpuRailAtFloor(u32 vminMv)
+    {
+        const u32 uv = board::GetVoltage(HocClkVoltage_GPU);
+        return !uv || uv + 10000 >= vminMv * 1000;
+    }
+
+    // Raises the GPU rail to the floor for memTargetHz before the RAM clock goes up. False when
+    // it didn't get there: then the RAM clock stays where it is this tick (tried again next tick).
+    bool DVFSBeforeSet(u32 memTargetHz)
     {
         s32 dvfsOffset = config::GetConfigValue(HocClkConfigValue_DVFSOffset);
         // SyncGpuVoltTable applies max(original[i], rawFloor + offset) for every
         // table entry.  The offset shifts the floor (negative = lower floor, less
         // forced raise); natural voltages above the adjusted floor are never changed.
-        // vmin (adjusted floor) is used only for the direct I2C safety raise below.
+        // vmin (adjusted floor) is reported in gContext.voltages[GPU].
         u32 rawFloor = board::GetMinimumGpuVmin(memTargetHz / 1000000, board::GetGpuSpeedoBracket());
         s32 adjusted = (s32)rawFloor + dvfsOffset;
         u32 vmin = (u32)std::max(0, std::min(1000, adjusted));
@@ -305,20 +375,34 @@ namespace clockManager {
 
         board::SyncGpuVoltTable(dvfsOffset, rawFloor);
 
-        // Raise hardware voltage immediately if below the required floor.
-        // This covers the gap between the table write and the next PCV GPU event.
-        // Only raises (never lowers), so safe to call.
-        // Mariko only: I2c_Mariko_GPU is the Mariko GPU rail. Erista has no
-        // equivalent rail abstraction here, so on Erista we rely solely on the
-        // SyncGpuVoltTable write + the GPU clock bounce (DVFSAfterSet) to make PCV
-        // re-read the floored table - matching hoc-clk's Erista behaviour.
-        if (board::GetSocType() == HocClkSocType_Mariko) {
-            if (vmin && I2c_BuckConverter_GetMvOut(&I2c_Mariko_GPU) < vmin) {
-                I2c_BuckConverter_SetMvOut(&I2c_Mariko_GPU, vmin);
+        // Raise the GPU rail BEFORE the RAM clock goes up (both SoCs, as hoc-clk does).
+        // Through PCV, not a direct I2C write: PCV owns the regulator, and a write behind
+        // its back leaves its cached voltage code (the base of its next settle time)
+        // wrong and can race its own I2C transactions.
+        ReapplyGpuClock();
+
+        // PCV can leave a same-frequency request alone. Then force a real change and back
+        // (as DVFSVoltUpdate does): it applies the floored table on the way. Still short of
+        // the floor (e.g. no voltage table found): the RAM clock doesn't go up on a rail that
+        // isn't ready for it, and the forced change waits 2 s before the next try (each one
+        // moves the GPU clock); the plain request above is still made every tick.
+        if (vmin && !GpuRailAtFloor(vmin)) {
+            static u64 s_forceAfterNs = 0;
+            const u64 nowNs = armTicksToNs(armGetSystemTick());
+            if (nowNs < s_forceAfterNs)
+                return false;
+
+            BounceGpu(board::GetHz(HocClkModule_GPU));
+            if (!GpuRailAtFloor(vmin)) {
+                s_forceAfterNs = nowNs + 2'000'000'000ULL;
+                fileUtils::LogLine("[dvfs] DVFSBeforeSet: GPU rail %u uV, floor %u mV -> RAM clock not raised, retried in 2 s",
+                    board::GetVoltage(HocClkVoltage_GPU), vmin);
+                return false;
             }
         }
 
         gContext.voltages[HocClkVoltage_GPU] = vmin * 1000;
+        return true;
     }
 
     void DVFSAfterSet(u32 memTargetHz)
@@ -336,19 +420,8 @@ namespace clockManager {
         // PcvHijackGpuVolts(0) in DVFSReset/hasChanged still handles table restore.
         board::SyncGpuVoltTable(dvfsOffset, rawFloor);
 
-        // PCV only re-evaluates its voltage table when a GPU clock-rate change arrives.
-        // Send the current frequency back to itself to trigger a table traversal —
-        // clkrstSetClockRate/pcvSetClockRate fires the DVFS evaluation unconditionally,
-        // so same-freq → same-freq still re-reads the freshly-written table.
-        // Use board::GetHz (live hardware read) so the bounce fires even when no GPU
-        // override is active (gContext.freqs[GPU] is 0 in that case).
-        // GetNearestHz snaps to a valid table entry so PCV receives a well-formed request.
-        u32 gpuHz = board::GetHz(HocClkModule_GPU);
-        if (gpuHz) {
-            u32 maxHz = GetMaxAllowedHz(HocClkModule_GPU, gContext.profile);
-            u32 nearestGpuHz = GetNearestHz(HocClkModule_GPU, gpuHz, maxHz);
-            board::SetHz(HocClkModule_GPU, nearestGpuHz);
-        }
+        // Lower the GPU rail AFTER the RAM clock went down.
+        ReapplyGpuClock();
 
         fileUtils::LogLine("[dvfs] DVFSAfterSet: done");
     }
@@ -370,11 +443,7 @@ namespace clockManager {
 
         // The SetHz(GPU) that triggered this function already ran with the old table.
         // Bounce to force PCV to traverse the freshly-written table now.
-        u32 gpuHz = board::GetHz(HocClkModule_GPU);
-        if (gpuHz) {
-            board::SetHz(HocClkModule_GPU, ~0u);
-            board::SetHz(HocClkModule_GPU, gpuHz);
-        }
+        BounceGpu(board::GetHz(HocClkModule_GPU));
     }
 
     // GPU clock the GPU governor currently wants, with its minimum-frequency
@@ -437,10 +506,12 @@ namespace clockManager {
 
             fileUtils::LogLine("[dvfs] DVFSReset: targetHz=%u nearestHz=%u", targetHz, nearestHz);
             if (targetHz) {
-                board::SetHz(HocClkModule_GPU, ~0u);
-                board::SetHz(HocClkModule_GPU, nearestHz);
+                BounceGpu(nearestHz);
             } else {
-                board::SetHz(HocClkModule_GPU, ~0u);
+                // A real rate change first (PCV re-reads the restored table), then stock
+                const u32 other = GpuNeighbourHz(board::GetHz(HocClkModule_GPU));
+                if (other)
+                    board::SetHz(HocClkModule_GPU, other);
                 board::ResetToStockGpu();
             }
             s_lastDvfsOffset = INT32_MIN; // force re-apply when DVFS re-enables
@@ -470,9 +541,15 @@ namespace clockManager {
             // DVFSReset: it would write the profile/override GPU clock through the
             // MEM module path, overriding the 76 MHz APM throttle.
             // When ow_boost is ON the configured clock wins, so DVFSReset runs normally.
+            // Once per return to stock (s_memResetDone).
             if (!( !(bool)config::GetConfigValue(HocClkConfigValue_OverwriteBoostMode) &&
                    (isBoost || s_boostExitDeadlineNs != 0) )) {
-                DVFSReset();
+                const u32 dvfsMode = (u32)config::GetConfigValue(HocClkConfigValue_DVFSMode);
+                if (!s_memResetDone || s_memResetMode != dvfsMode) {
+                    DVFSReset();
+                    s_memResetDone = true;
+                    s_memResetMode = dvfsMode;
+                }
             }
             break;
         case HocClkModule_Display:
@@ -610,11 +687,7 @@ namespace clockManager {
                     // MUST use board::GetHz (live hardware read) — gContext.freqs[GPU]
                     // is 0 when no GPU override is active, which would silently skip
                     // the bounce.
-                    u32 gpuHz = board::GetHz(HocClkModule_GPU);
-                    if (gpuHz) {
-                        board::SetHz(HocClkModule_GPU, ~0u);
-                        board::SetHz(HocClkModule_GPU, gpuHz);
-                    }
+                    BounceGpu(board::GetHz(HocClkModule_GPU));
                 }
             }
 
@@ -636,10 +709,12 @@ namespace clockManager {
                     if (module == HocClkModule_MEM && GpuVoltDvfsSoc()
                         && targetHz > oldHz
                         && config::GetConfigValue(HocClkConfigValue_DVFSMode) == DVFSMode_Hijack) {
-                        DVFSBeforeSet(targetHz);
+                        if (!DVFSBeforeSet(targetHz))
+                            continue;   // GPU rail not at the floor yet: RAM keeps its clock, retried next tick
                     }
 
                     if (module == HocClkModule_MEM) {
+                        s_memResetDone = false;   // its next return to stock resets again
                         fileUtils::LogLine("[mgr] SetHz(MEM, %u) calling...", nearestHz);
                     }
                     board::SetHz((HocClkModule)module, nearestHz);
@@ -699,6 +774,7 @@ namespace clockManager {
 
         // restore clocks to stock values on app or profile change
         if (hasChanged) {
+            s_memResetDone = false;   // RAM is reset below: DVFSReset runs again once it's on stock
             fileUtils::LogLine("[mgr] hasChanged: ResetToStock + DVFSReset starting");
             // CPU is intentionally NOT reset here.  board::ResetToStock() reads the
             // current APM configuration and applies its cpu_hz — if APM happens to
@@ -943,11 +1019,10 @@ namespace clockManager {
         //      small or zero, so PCV's internal sanity checks pass.
         //
         //   3. ResetToStockGpu() — bounces the GPU clock so PCV picks up
-        //      the restored table. NOTE: do NOT use SetHz(GPU, ~0u) here
-        //      like DVFSReset does. The ~0u flush is only safe inside
-        //      DVFSReset's tight ~0u → real_hz pair where it's transient.
-        //      Standalone, with apm lookups in between, it leaves PCV in
-        //      an invalid state long enough to abort with 2162-0002.
+        //      the restored table. NOTE: never SetHz(GPU, ~0u) (no path
+        //      uses it now, see BounceGpu): it jumps to the top of PCV's
+        //      table and, with apm lookups in between, leaves PCV in an
+        //      invalid state long enough to abort with 2162-0002.
         //
         // Skipping step 1 (the original v6 bug) caused PCV abort 2162-0002
         // whenever a user toggled the sysmodule off while RAM OC was active:
@@ -1085,6 +1160,7 @@ namespace clockManager {
         if (enabledChanged) {
             fileUtils::LogLine("[mgr] Enabled changed: %s", enabled ? "on" : "off");
             gPrevEnabled = enabled;
+            s_memResetDone = false;   // DVFSReset runs again once RAM is on stock
         }
 
         bool needsDvfsSleep = false;
