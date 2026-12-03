@@ -34,11 +34,10 @@ namespace errors {
     void ThrowException(const char* format, ...) {
         va_list args;
         va_start(args, format);
-        fileUtils::LogLine(format, args);
+        fileUtils::LogLineV(format, args);
         va_end(args);
         diagAbortWithResult(MAKERESULT(Module_Libnx, LibnxError_ShouldNotHappen));
         // throw std::runtime_error(msg);
     }
 }
-#endif // ENABLE_LOGGING — non-logging builds use the inline no-arg
-       // ThrowException in errors.hpp (same abort, no message formatting).
+#endif // ENABLE_LOGGING (logging off: the inline ThrowException in errors.hpp)

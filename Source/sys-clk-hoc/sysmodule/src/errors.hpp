@@ -29,7 +29,12 @@
 #include <switch.h>
 #include <stdexcept>
 
+#ifdef ENABLE_LOGGING
 #define ERROR_THROW(format, ...) errors::ThrowException(format "\n  in %s:%u", ##__VA_ARGS__, __FILE__, __LINE__)
+#else
+// No log to write to: same abort, message dropped
+#define ERROR_THROW(format, ...) errors::ThrowException()
+#endif
 #define ERROR_RESULT_THROW(rc, format, ...) ERROR_THROW(format "\n  RC: [0x%x] %04d-%04d", ##__VA_ARGS__, rc, R_MODULE(rc), R_DESCRIPTION(rc))
 #define ASSERT_RESULT_OK(rc, format, ...)                                    \
     if (R_FAILED(rc))                                                        \
@@ -46,16 +51,9 @@ namespace errors {
 #ifdef ENABLE_LOGGING
     void ThrowException(const char* format, ...);
 #else
-    // Logging compiled out: the exception message had nowhere to go anyway
-    // (ThrowException only prints via fileUtils::LogLine before aborting), so
-    // drop the entire formatting path.  The variadic-template no-op ignores
-    // all arguments — the 60 ASSERT_/ERROR_THROW format strings and their
-    // __FILE__ path literals become unreferenced and vanish from .rodata —
-    // while the abort itself (same Result code) is preserved exactly.  The
-    // R_FAILED checks at every ASSERT site still run; only the diagnostics
-    // text is gone.
-    template <typename... Args>
-    [[noreturn]] static inline void ThrowException(Args&&...) {
+    // Logging off: same abort (same Result), no message. The R_FAILED checks
+    // at every ASSERT still run.
+    [[noreturn]] static inline void ThrowException() {
         diagAbortWithResult(MAKERESULT(Module_Libnx, LibnxError_ShouldNotHappen));
     }
 #endif

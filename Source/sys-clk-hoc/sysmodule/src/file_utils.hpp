@@ -51,17 +51,16 @@ namespace fileUtils {
 #ifdef ENABLE_LOGGING
     bool IsLogEnabled();
     void LogLine(const char* format, ...);
+    void LogLineV(const char* format, va_list args);
 #else
-    // Logging compiled out (build with `make ENABLE_LOGGING=1` to enable).
-    //
-    // LogLine becomes a variadic-template no-op: every call site still
-    // type-checks, but the empty inline body means the calls — and their
-    // format-string literals, which become unreferenced — are removed by
-    // -Os/LTO.  This strips both the logging code and its strings from
-    // .text/.rodata without touching any of the ~100 call sites.
+    // Logging off (`make ENABLE_LOGGING=1` to turn it on). LogLine is a macro
+    // below: its arguments are dropped, so nothing in them is built or run.
     static inline bool IsLogEnabled() { return false; }
-    template <typename... Args>
-    static inline void LogLine(Args&&...) {}
+    static inline void LogLineOff() {}
 #endif
 
 }
+
+#ifndef ENABLE_LOGGING
+#define LogLine(...) LogLineOff()
+#endif

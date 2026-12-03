@@ -82,9 +82,11 @@ namespace clockManager {
     HocClkContext gContext = {};
     HocClkContext gContextSnapshot = {};  // IPC-visible snapshot; updated at end of each Tick()
     FreqTable gFreqTable[HocClkModule_EnumMax];
+#ifdef ENABLE_LOGGING
     std::uint64_t gLastTempLogNs = 0;
     std::uint64_t gLastFreqLogNs = 0;
     std::uint64_t gLastPowerLogNs = 0;
+#endif
     std::uint64_t gLastCsvWriteNs = 0;
 
     bool IsAssignableHz(HocClkModule module, std::uint32_t hz)
@@ -428,11 +430,13 @@ namespace clockManager {
     {
         s32 dvfsOffset = config::GetConfigValue(HocClkConfigValue_DVFSOffset);
         u32 rawFloor = board::GetMinimumGpuVmin(memTargetHz / 1000000, board::GetGpuSpeedoBracket());
+#ifdef ENABLE_LOGGING
         s32 adjusted = (s32)rawFloor + dvfsOffset;
         u32 vmin = (u32)std::max(0, std::min(1000, adjusted));
 
         fileUtils::LogLine("[dvfs] DVFSAfterSet: memHz=%u, rawFloor=%u, offset=%d, vmin=%u",
             memTargetHz, rawFloor, dvfsOffset, vmin);
+#endif
 
         // SyncGpuVoltTable applies max(original[i], rawFloor + offset) for every
         // entry — offset shifts the floor, natural voltages above it are untouched.
@@ -453,11 +457,13 @@ namespace clockManager {
         s32 dvfsOffset = config::GetConfigValue(HocClkConfigValue_DVFSOffset);
         u32 memHz = gContext.freqs[HocClkModule_MEM];
         u32 rawFloor = board::GetMinimumGpuVmin(memHz / 1000000, board::GetGpuSpeedoBracket());
+#ifdef ENABLE_LOGGING
         s32 adjusted = (s32)rawFloor + dvfsOffset;
         u32 vmin = (u32)std::max(0, std::min(1000, adjusted));
 
         fileUtils::LogLine("[dvfs] DVFSVoltUpdate: memHz=%u, rawFloor=%u, offset=%d, vmin=%u",
             memHz, rawFloor, dvfsOffset, vmin);
+#endif
 
         board::SyncGpuVoltTable(dvfsOffset, rawFloor);
 
@@ -874,34 +880,46 @@ namespace clockManager {
 
         // temperatures do not and should not force a refresh, hasChanged untouched
         std::uint32_t millis = 0;
+#ifdef ENABLE_LOGGING
         bool shouldLogTemp = ConfigIntervalTimeout(HocClkConfigValue_TempLogIntervalMs, ns, &gLastTempLogNs);
+#endif
         for (unsigned int sensor = 0; sensor < HocClkThermalSensor_EnumMax; sensor++) {
             millis = board::GetTemperatureMilli((HocClkThermalSensor)sensor);
+#ifdef ENABLE_LOGGING
             if (shouldLogTemp) {
                 fileUtils::LogLine("[mgr] %s temp: %u.%u °C", board::GetThermalSensorName((HocClkThermalSensor)sensor, true), millis / 1000, (millis - millis / 1000 * 1000) / 100);
             }
+#endif
             gContext.temps[sensor] = millis;
         }
 
         // power stats do not and should not force a refresh, hasChanged untouched
         std::int32_t mw = 0;
+#ifdef ENABLE_LOGGING
         bool shouldLogPower = ConfigIntervalTimeout(HocClkConfigValue_PowerLogIntervalMs, ns, &gLastPowerLogNs);
+#endif
         for (unsigned int sensor = 0; sensor < HocClkPowerSensor_EnumMax; sensor++) {
             mw = board::GetPowerMw((HocClkPowerSensor)sensor);
+#ifdef ENABLE_LOGGING
             if (shouldLogPower) {
                 fileUtils::LogLine("[mgr] Power %s: %d mW", board::GetPowerSensorName((HocClkPowerSensor)sensor, false), mw);
             }
+#endif
             gContext.power[sensor] = mw;
         }
 
         // real freqs do not and should not force a refresh, hasChanged untouched
         std::uint32_t realHz = 0;
+#ifdef ENABLE_LOGGING
         bool shouldLogFreq = ConfigIntervalTimeout(HocClkConfigValue_FreqLogIntervalMs, ns, &gLastFreqLogNs);
+#endif
         for (unsigned int module = 0; module < HocClkModule_EnumMax; module++) {
             realHz = board::GetRealHz((HocClkModule)module);
+#ifdef ENABLE_LOGGING
             if (shouldLogFreq) {
                 fileUtils::LogLine("[mgr] %s real freq: %u.%u MHz", board::GetModuleName((HocClkModule)module, true), realHz / 1000000, realHz / 100000 - realHz / 1000000 * 10);
             }
+#endif
             gContext.realFreqs[module] = realHz;
         }
 
@@ -955,7 +973,9 @@ namespace clockManager {
         }
 
         gRunning = false;
+#ifdef ENABLE_LOGGING
         gLastTempLogNs = 0;
+#endif
         gLastCsvWriteNs = 0;
 
         // Read the externally-managed KIP at sdmc:/atmosphere/kips/hoc.kip

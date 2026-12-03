@@ -33,7 +33,9 @@ namespace fileUtils {
 
     namespace {
 
-        u64 bootTimeS;
+#ifdef ENABLE_LOGGING
+        u64 bootTimeS;  // log timestamps
+#endif
         LockableMutex g_csv_mutex;
         std::atomic_bool g_has_initialized = false;
 #ifdef ENABLE_LOGGING
@@ -75,10 +77,15 @@ namespace fileUtils {
     }
 
     void LogLine(const char* format, ...) {
-        std::scoped_lock lock{g_log_mutex};
-
         va_list args;
         va_start(args, format);
+        LogLineV(format, args);
+        va_end(args);
+    }
+
+    void LogLineV(const char* format, va_list args) {
+        std::scoped_lock lock{g_log_mutex};
+
         if (g_has_initialized) {
             RefreshFlags(false);
 
@@ -96,7 +103,6 @@ namespace fileUtils {
                 }
             }
         }
-        va_end(args);
     }
 #endif
 
@@ -155,11 +161,13 @@ namespace fileUtils {
         }
     }
 
+#ifdef ENABLE_LOGGING
     void SetBootTime() {
         timespec bootTime = {};
         clock_gettime(CLOCK_REALTIME, &bootTime);
         bootTimeS = bootTime.tv_sec;
     }
+#endif
 
     void InitializeAsync() {
         Thread initThread = {0};
@@ -176,7 +184,9 @@ namespace fileUtils {
 
         __libnx_init_time();
         timeExit();
+#ifdef ENABLE_LOGGING
         SetBootTime();
+#endif
 
         if (R_SUCCEEDED(rc)) {
             rc = fsInitialize();

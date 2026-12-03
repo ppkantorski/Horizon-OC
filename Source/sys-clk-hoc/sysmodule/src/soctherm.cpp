@@ -440,7 +440,13 @@ namespace soctherm {
         WriteReg(base, offset, ReadReg<T>(base, offset) & ~mask);
     }
 
+#ifdef ENABLE_LOGGING
+    #define MAP_NAME(n) , n
     Result MapAddress(u64 &va, const u64 &physAddr, const char *name) {
+#else
+    #define MAP_NAME(n)
+    Result MapAddress(u64 &va, const u64 &physAddr) {
+#endif
         Result mapResult = QueryMemoryMapping(&va, physAddr, 0x1000);
         if (R_FAILED(mapResult)) {
             fileUtils::LogLine("[Soctherm] Failed to map %s! %u", name, R_DESCRIPTION(mapResult));
@@ -626,9 +632,10 @@ namespace soctherm {
         isMariko = board::GetSocType() == HocClkSocType_Mariko;
 
         constexpr u64 SocthermPa = 0x700E2000, FusePa = 0x7000F000, CarPa = 0x60006000;
-        R_UNLESS(MapAddress(socthermVa, SocthermPa, "soctherm"));
-        R_UNLESS(MapAddress(    fuseVa,     FusePa,     "fuse"));
-        R_UNLESS(MapAddress(     carVa,      CarPa,      "car"));
+        R_UNLESS(MapAddress(socthermVa, SocthermPa MAP_NAME("soctherm")));
+        R_UNLESS(MapAddress(    fuseVa,     FusePa     MAP_NAME("fuse")));
+        R_UNLESS(MapAddress(     carVa,      CarPa      MAP_NAME("car")));
+        #undef MAP_NAME
 
         WriteReg(carVa, CAR_CLK_SOURCE_TSENSOR, CAR_CLK_SOURCE_TSENSOR_VAL);
         SetBits(carVa, CAR_CLK_OUT_ENB_V, 0x10);

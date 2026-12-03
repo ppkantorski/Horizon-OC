@@ -65,9 +65,11 @@ namespace clockManager {
     // Duration of the boost-exit hold window.
     static constexpr u64 kBoostExitHoldNs = 500'000'000ULL;
 
+#ifdef ENABLE_LOGGING
     extern std::uint64_t gLastTempLogNs;
     extern std::uint64_t gLastFreqLogNs;
     extern std::uint64_t gLastPowerLogNs;
+#endif
     extern std::uint64_t gLastCsvWriteNs;
 
 

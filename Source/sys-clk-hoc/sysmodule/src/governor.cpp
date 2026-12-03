@@ -224,6 +224,7 @@ namespace governor {
             static u64 s_traceNextNs = 0;
             static u32 s_traceLoad = 0, s_traceDesired = 0, s_traceNew = 0, s_traceHold = 0;
             static bool s_traceApplied = false, s_traceDebounce = false;
+            static u32 s_traceGpuNew = 0;
             const u64 traceNowNs = armTicksToNs(armGetSystemTick());
             if (traceNowNs >= s_traceNextNs) {
                 s_traceNextNs = traceNowNs + 1'000'000'000ULL;
@@ -243,6 +244,17 @@ namespace governor {
                 if (!cpuInBoost && reqMhz == s_traceLastReq && realMhz && realMhz * 100 < reqMhz * 85)
                     board::LogCpuClockState(reqMhz, realMhz);
                 s_traceLastReq = reqMhz;
+
+                // GPU and RAM. new: the GPU governor's last pick this second (0 = none).
+                // hw: requested GPU clock. real / rail / mem: from the tick thread's last refresh
+                fileUtils::LogLine("[gov] gpu %s load %u new %u hw %u real %u rail %u mV mem %u",
+                    isGpuGovernorEnabled ? "on" : "off",
+                    clockManager::gContext.partLoad[HocClkPartLoad_GPU], s_traceGpuNew / 1000000,
+                    board::GetHz(HocClkModule_GPU) / 1000000,
+                    clockManager::gContext.realFreqs[HocClkModule_GPU] / 1000000,
+                    clockManager::gContext.voltages[HocClkVoltage_GPU] / 1000,
+                    clockManager::gContext.realFreqs[HocClkModule_MEM] / 1000000);
+                s_traceGpuNew = 0;
             }
 #endif
 
@@ -480,6 +492,9 @@ namespace governor {
                         newHz = gpuTable.list[TableIndexForHz(gpuTable, flooredHz)];
                     }
 
+#ifdef ENABLE_LOGGING
+                    s_traceGpuNew = newHz;
+#endif
                     if ((!goingDown || (gpuDownHoldRemaining == 0)) && clockManager::IsAssignableHz(HocClkModule_GPU, newHz)) {
                         board::SetHz(HocClkModule_GPU, newHz);
                         clockManager::gContext.freqs[HocClkModule_GPU] = newHz;
