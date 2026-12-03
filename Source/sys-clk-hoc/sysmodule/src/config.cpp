@@ -31,6 +31,10 @@
 #include <sstream>
 #include <algorithm>
 #include <cstring>
+#include <climits>
+#include <iterator>
+#include <cstdio>
+#include <strings.h>
 #include <ctime>
 #include <map>
 #include <string>
@@ -42,6 +46,7 @@
 #include "errors.hpp"
 #include "file_utils.hpp"
 #include <climits>
+#include <iterator>
 
 namespace config {
 
@@ -193,15 +198,102 @@ namespace config {
         void Load() {
             fileUtils::LogLine("[cfg] Reading %s", gPath.c_str());
 
+            // config.ini is rewritten (overlay, minIni) by removing it and renaming a temp
+            // file into place. Missing for that moment: keep what's loaded and retry.
+            const time_t mtime = CheckModificationTime();
+            if (!mtime && gLoaded) {
+                fileUtils::LogLine("[cfg] File missing, keeping loaded config");
+                return;
+            }
+
             Close();
-            gMtime = CheckModificationTime();
+            gMtime = mtime;
             if (!gMtime) {
                 fileUtils::LogLine("[cfg] Error finding file");
             } else if (!ini_browse(&BrowseIniFunc, nullptr, gPath.c_str())) {
                 fileUtils::LogLine("[cfg] Error loading file");
+                gMtime = 0;   // read again next tick
             }
 
             gLoaded = true;
+        }
+
+        // What a reload produces that sys-clk uses: profile clocks and the overlay-managed
+        // values. Lets Refresh() tell a save that changed nothing (overlay-only keys).
+        std::uint64_t LoadedChecksum() {
+            std::uint64_t h = 1469598103934665603ULL;
+            auto mix = [&h](std::uint64_t v) {
+                h ^= v;
+                h *= 1099511628211ULL;
+            };
+            for (const auto& [key, mhz] : gProfileMHzMap) {
+                mix(std::get<0>(key));
+                mix(std::get<1>(key));
+                mix(std::get<2>(key));
+                mix(mhz);
+            }
+            for (unsigned int i = 0; i < KipConfigValue_FIRST; i++)
+                mix(configValues[i]);
+            return h;
+        }
+
+        // [values] keys in one pass with a single open of config.ini. out[i] is LONG_MIN
+        // for a missing or empty key (as ini_getl's default). False if the file can't be
+        // opened or has no [values] section, so the caller keeps its cached values.
+        bool ReadFileValues(const char* const keys[], long out[], size_t count) {
+            for (size_t i = 0; i < count; i++)
+                out[i] = LONG_MIN;
+
+            FILE* f = fopen(gPath.c_str(), "rb");
+            if (!f)
+                return false;
+
+            char line[INI_BUFFERSIZE];
+            bool inValues = false, sawValues = false, partial = false;
+            while (fgets(line, sizeof(line), f)) {
+                const bool tail = partial;   // rest of an over-long line
+                partial = !strchr(line, '\n') && !feof(f);
+                if (tail)
+                    continue;
+
+                char* p = line;
+                while (*p == ' ' || *p == '\t')
+                    p++;
+                if (*p == '[') {
+                    char* end = strchr(p, ']');
+                    if (end) {
+                        *end = '\0';
+                        inValues = !strcasecmp(p + 1, CONFIG_VAL_SECTION);
+                        sawValues |= inValues;
+                    }
+                    continue;
+                }
+                if (!inValues || *p == ';' || *p == '#')
+                    continue;
+
+                char* sep = strpbrk(p, "=:");
+                if (!sep)
+                    continue;
+                char* keyEnd = sep;
+                while (keyEnd > p && (keyEnd[-1] == ' ' || keyEnd[-1] == '\t'))
+                    keyEnd--;
+                *keyEnd = '\0';
+
+                char* v = sep + 1;
+                while (*v == ' ' || *v == '\t')
+                    v++;
+                if (*v == '\0' || *v == '\r' || *v == '\n' || *v == ';' || *v == '#')
+                    continue;   // empty value: default
+
+                for (size_t i = 0; i < count; i++) {
+                    if (out[i] == LONG_MIN && !strcasecmp(p, keys[i])) {
+                        out[i] = (v[0] && (v[1] == 'x' || v[1] == 'X')) ? strtol(v, NULL, 16) : strtol(v, NULL, 10);
+                        break;
+                    }
+                }
+            }
+            fclose(f);
+            return sawValues;
         }
 
     }
@@ -229,8 +321,12 @@ namespace config {
     bool Refresh() {
         std::scoped_lock lock{gConfigMutex};
         if (!gLoaded || gMtime != CheckModificationTime()) {
+            const bool wasLoaded = gLoaded;
+            const std::uint64_t before = wasLoaded ? LoadedChecksum() : 0;
             Load();
-            return true;
+            // A save that changed nothing sys-clk uses (e.g. an overlay display setting)
+            // doesn't need the clocks applied again
+            return !wasLoaded || LoadedChecksum() != before;
         }
         return false;
     }
@@ -261,10 +357,20 @@ namespace config {
         std::scoped_lock lock{gConfigMutex};
         bool changed = false;
 
-        // dvfs_offset — absent → treat as 0 mV (default)
-        long rawDvfs = ini_getl(CONFIG_VAL_SECTION,
+        // One read of the file for all keys. File being replaced by another writer
+        // (missing or without [values]): keep the cached values, check again next tick.
+        const char* const keys[] = {
             hocclkFormatConfigValue(HocClkConfigValue_DVFSOffset, false),
-            LONG_MIN, gPath.c_str());
+            hocclkFormatConfigValue(HocClkConfigValue_CpuGovernorMinimumFreq, false),
+            hocclkFormatConfigValue(HocClkConfigValue_GpuGovernorMinimumFreq, false),
+            hocclkFormatConfigValue(HocClkConfigValue_AllowGoverning, false),
+        };
+        long raw[std::size(keys)];
+        if (!ReadFileValues(keys, raw, std::size(keys)))
+            return false;
+
+        // dvfs_offset — absent → treat as 0 mV (default)
+        long rawDvfs = raw[0];
         int32_t fileMV   = (rawDvfs == LONG_MIN) ? 0 : static_cast<int32_t>(rawDvfs);
         int32_t cachedMV = static_cast<int32_t>(static_cast<int64_t>(
                                configValues[HocClkConfigValue_DVFSOffset]));
@@ -275,9 +381,7 @@ namespace config {
         }
 
         // cpu_gov_min_freq — absent → fall back to sysmodule default 612 MHz
-        long rawHz = ini_getl(CONFIG_VAL_SECTION,
-            hocclkFormatConfigValue(HocClkConfigValue_CpuGovernorMinimumFreq, false),
-            LONG_MIN, gPath.c_str());
+        long rawHz = raw[1];
         uint64_t fileHz   = (rawHz == LONG_MIN) ? 612000000ULL : static_cast<uint64_t>(rawHz);
         uint64_t cachedHz = configValues[HocClkConfigValue_CpuGovernorMinimumFreq];
         if (fileHz != cachedHz) {
@@ -286,9 +390,7 @@ namespace config {
         }
 
         // gpu_gov_min_freq — absent → fall back to sysmodule default 153.6 MHz
-        long rawGpuHz = ini_getl(CONFIG_VAL_SECTION,
-            hocclkFormatConfigValue(HocClkConfigValue_GpuGovernorMinimumFreq, false),
-            LONG_MIN, gPath.c_str());
+        long rawGpuHz = raw[2];
         uint64_t fileGpuHz   = (rawGpuHz == LONG_MIN) ? 76800000ULL : static_cast<uint64_t>(rawGpuHz);
         uint64_t cachedGpuHz = configValues[HocClkConfigValue_GpuGovernorMinimumFreq];
         if (fileGpuHz != cachedGpuHz) {
@@ -303,9 +405,7 @@ namespace config {
         // picks up the mtime change (up to 2 seconds on FAT).  Polling here
         // means HandleGovernor() disables the governor within one tick instead.
         long defaultAllowGov = static_cast<long>(hocclkDefaultConfigValue(HocClkConfigValue_AllowGoverning));
-        long rawAllow = ini_getl(CONFIG_VAL_SECTION,
-            hocclkFormatConfigValue(HocClkConfigValue_AllowGoverning, false),
-            defaultAllowGov, gPath.c_str());
+        long rawAllow = (raw[3] == LONG_MIN) ? defaultAllowGov : raw[3];
         uint64_t fileAllow   = hocclkValidConfigValue(HocClkConfigValue_AllowGoverning,
                                    static_cast<uint64_t>(rawAllow))
                                ? static_cast<uint64_t>(rawAllow)

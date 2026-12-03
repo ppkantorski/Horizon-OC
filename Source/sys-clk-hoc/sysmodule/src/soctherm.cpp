@@ -607,6 +607,21 @@ namespace soctherm {
         *calibration = calib;
     }
 
+#ifdef ENABLE_LOGGING
+    void ReadCpuThrottleRegs(u32 &pskip, u32 &throt, u32 &ocIntr, u32 &burst, u32 &superDiv) {
+        pskip = throt = ocIntr = burst = superDiv = 0;
+        if (socthermVa) {
+            pskip  = ReadReg<u32>(socthermVa, 0x418);   // CPU_PSKIP_STATUS
+            throt  = ReadReg<u32>(socthermVa, 0x428);   // THROT_STATUS
+            ocIntr = ReadReg<u32>(socthermVa, 0x39C);   // OC_INTR_STATUS
+        }
+        if (carVa) {
+            burst    = ReadReg<u32>(carVa, 0x368);      // CCLKG_BURST_POLICY
+            superDiv = ReadReg<u32>(carVa, 0x36C);      // SUPER_CCLKG_DIVIDER
+        }
+    }
+#endif
+
     void Initialize() {
         isMariko = board::GetSocType() == HocClkSocType_Mariko;
 

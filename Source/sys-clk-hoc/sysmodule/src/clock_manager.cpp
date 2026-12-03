@@ -626,6 +626,10 @@ namespace clockManager {
             // Intentionally NOT returning here — GPU and MEM still need to be managed.
         }
 
+        // Governor state first, so CPU / GPU are applied in this same pass when a
+        // governor is switched off (they come before the Governor module in the loop).
+        governor::HandleGovernor(isBoost);
+
         bool returnRaw = false; // Return a value scaled to MHz instead of raw value
         for (unsigned int module = 0; module < HocClkModule_EnumMax; module++) {
             u32 oldHz = board::GetHz((HocClkModule)module); // Get Old hz (used primarily for DVFS Logic)
@@ -639,10 +643,6 @@ namespace clockManager {
                 targetHz = config::GetAutoClockHz(gContext.applicationId, (HocClkModule)module, gContext.profile, returnRaw);
                 if (!targetHz)
                     targetHz = config::GetAutoClockHz(HOCCLK_GLOBAL_PROFILE_TID, (HocClkModule)module, gContext.profile, returnRaw);
-            }
-
-            if (module == HocClkModule_Governor) {
-                governor::HandleGovernor(targetHz);
             }
 
             bool noCPU = governor::isCpuGovernorEnabled;

@@ -632,7 +632,14 @@ namespace ipcService {
         std::int32_t priority;
         Result rc = svcGetThreadPriority(&priority, CUR_THREAD_HANDLE);
         ASSERT_RESULT_OK(rc, "svcGetThreadPriority");
-        rc = ipcServerInit(&gServer, SYSCLK_IPC_SERVICE_NAME, 42);
+        // The overlay checks whether sys-clk is up by briefly registering this service name
+        // itself. If that lands at the same moment, registration fails: try again shortly.
+        for (int i = 0; i < 50; i++) {
+            rc = ipcServerInit(&gServer, SYSCLK_IPC_SERVICE_NAME, 42);
+            if (R_SUCCEEDED(rc))
+                break;
+            svcSleepThread(10'000'000);
+        }
         ASSERT_RESULT_OK(rc, "ipcServerInit");
         rc = threadCreate(&gThread, &ProcessThreadFunc, nullptr, NULL, 0x4000, priority, -2);
         ASSERT_RESULT_OK(rc, "threadCreate");

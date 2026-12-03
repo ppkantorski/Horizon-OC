@@ -37,7 +37,7 @@ namespace governor {
     extern bool lastVrrGovernorState;
     void startThreads();
     void exitThreads();
-    void HandleGovernor(uint32_t targetHz);
+    void HandleGovernor(bool isBoost);
     // Single merged thread handling CPU + GPU + VRR governor loops.
     void GovernorThread(void* arg);
 }

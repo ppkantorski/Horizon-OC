@@ -27,6 +27,9 @@
 #include <rgltr.h>
 #include "board.hpp"
 #include "board_freq.hpp"
+#ifdef ENABLE_LOGGING
+#include "../soctherm.hpp"
+#endif
 #include "board_volt.hpp"
 #include "../file_utils.hpp"
 #include "../config.hpp"
@@ -712,17 +715,28 @@ namespace board {
             SetHz(HocClkModule_CPU, hz);
         }
 
+        // Voltage code at the LUT min index right now: the minimum PCV (or a previous
+        // rewrite) chose for the LUT that is in place. Read before the LUT is rewritten.
+        u32 CurrentMinCode() {
+            const u32 cfg = *reinterpret_cast<volatile u32 *>(cldvfs + CL_DVFS_OUTPUT_CFG_0);
+            return cpuLut.lut[(cfg >> 8) & 0x3F] & 0xFF;
+        }
+
         // PCV applies its low / high CPU vmin (below / above tbreak) as the LUT index in
         // CL_DVFS_OUTPUT_CFG.min, not in the LUT. After a LUT rewrite the index is set again:
-        // the first entry at or above the vmin.
-        void AdjustMinLutIndex() {
+        // the first entry at or above the vmin, and never below keepCode, the minimum that
+        // was in place. PCV's own switch point can differ from tbreak (Extreme table: PCV
+        // switches at 1785 MHz, tbreak is 2091), so after a wake the minimum stays where
+        // PCV put it until PCV changes it.
+        void AdjustMinLutIndex(u32 keepCode) {
             const u32 tbreak = CalculateTbreak(config::GetConfigValue(KipConfigValue_tableConf));
             u32 vminMv;
             if (GetHz(HocClkModule_CPU) >= tbreak)
                 vminMv = kip::marikoCpuHighVmin ? kip::marikoCpuHighVmin : OfficialHighVmin;
             else
                 vminMv = kip::marikoCpuLowVmin ? kip::marikoCpuLowVmin : OfficialLowVmin;
-            const u32 targetCode = vminMv <= PmicVmin ? 0 : (vminMv - PmicVmin + PmicStep - 1) / PmicStep;
+            const u32 vminCode = vminMv <= PmicVmin ? 0 : (vminMv - PmicVmin + PmicStep - 1) / PmicStep;
+            const u32 targetCode = std::max(vminCode, keepCode);
 
             u32 minIndex = LutSize - 1;
             u32 bestCode = 0xFFFFFFFF;
@@ -747,11 +761,12 @@ namespace board {
 
         void RestoreCpuLut() {
             cpuLut.lastVmin = 0;
+            const u32 keepCode = CurrentMinCode();
             CopyLut(cpuLut.lut, cpuLut.table, LutSize);
             // twice: the CPU clock can cross tbreak (high / low vmin) in UnstuckFreqWar
-            AdjustMinLutIndex();
+            AdjustMinLutIndex(keepCode);
             UnstuckFreqWar();
-            AdjustMinLutIndex();
+            AdjustMinLutIndex(keepCode);
         }
 
         u32 FloorLutTable(u32 *lut, u32 minCode) {
@@ -885,15 +900,61 @@ namespace board {
         valid = SplitAndInterpolateDeltas(tmpLut, valid);
         PadLutTail(tmpLut, valid);
 
+        const u32 keepCode = CurrentMinCode();
         CopyLut(cpuLut.lut, tmpLut, LutSize);
         std::memcpy(cpuLut.applied, tmpLut, sizeof(cpuLut.applied));
-        AdjustMinLutIndex();
+        AdjustMinLutIndex(keepCode);
         UnstuckFreqWar();
         cpuLut.lastVmin = vmin;
     }
 
+#ifdef ENABLE_LOGGING
+    // Logging builds: CPU running well below the requested clock. Dump the CL-DVFS
+    // state and the soctherm / CAR throttle registers to tell throttling from DFLL issues.
+    void LogCpuClockState(u32 requestedMhz, u32 realMhz) {
+        u32 ctrl = 0, freqReq = 0, outCfg = 0, outForce = 0, monitor = 0;
+        if (cldvfs) {
+            ctrl     = *reinterpret_cast<volatile u32 *>(cldvfs + 0x00);   // CTRL (mode)
+            freqReq  = *reinterpret_cast<volatile u32 *>(cldvfs + 0x14);   // FREQ_REQ
+            outCfg   = *reinterpret_cast<volatile u32 *>(cldvfs + CL_DVFS_OUTPUT_CFG_0);
+            outForce = *reinterpret_cast<volatile u32 *>(cldvfs + 0x24);   // OUTPUT_FORCE
+            monitor  = *reinterpret_cast<volatile u32 *>(cldvfs + 0x2C);   // MONITOR_DATA
+        }
+        u32 pskip, throt, ocIntr, burst, superDiv;
+        soctherm::ReadCpuThrottleRegs(pskip, throt, ocIntr, burst, superDiv);
+        fileUtils::LogLine("[dvfs] CPU %u MHz real vs %u requested: dfll ctrl 0x%x freq_req 0x%08x out_cfg 0x%08x force 0x%08x mon 0x%08x",
+            realMhz, requestedMhz, ctrl, freqReq, outCfg, outForce, monitor);
+        fileUtils::LogLine("[dvfs] throttle: pskip 0x%08x throt 0x%08x oc 0x%08x burst 0x%08x super_div 0x%08x",
+            pskip, throt, ocIntr, burst, superDiv);
+    }
+#endif
+
     // A floored LUT is rewritten by PCV when the DFLL is set up again (wake): applied again.
     void CheckCpuMinVolt() {
+#ifdef ENABLE_LOGGING
+        // Logging builds: every change of the LUT min index (low / high vmin), by PCV or by us
+        if (cpuLut.initialized) {
+            static u32 s_lastMin = 0xFF;
+            const u32 cfg = *reinterpret_cast<volatile u32 *>(cldvfs + CL_DVFS_OUTPUT_CFG_0);
+            const u32 minIndex = (cfg >> 8) & 0x3F;
+            if (minIndex != s_lastMin) {
+                s_lastMin = minIndex;
+                fileUtils::LogLine("[dvfs] CPU LUT min index %u (%u mV) at CPU %u MHz, floor %u mV",
+                    minIndex, (cpuLut.lut[minIndex] & 0xFF) * PmicStep + PmicVmin,
+                    GetHz(HocClkModule_CPU) / 1000000, cpuLut.lastVmin);
+            }
+            // CPU UV tune (TUNE0 / TUNE1), written by PCV or by Live CPU UV
+            static u32 s_lastTune0 = 0, s_lastTune1 = 0;
+            const u32 tune0 = *reinterpret_cast<volatile u32 *>(cldvfs + CL_DVFS_TUNE0_0);
+            const u32 tune1 = *reinterpret_cast<volatile u32 *>(cldvfs + CL_DVFS_TUNE1_0);
+            if (tune0 != s_lastTune0 || tune1 != s_lastTune1) {
+                s_lastTune0 = tune0;
+                s_lastTune1 = tune1;
+                fileUtils::LogLine("[dvfs] CPU tune 0x%08x 0x%08x at CPU %u MHz", tune0, tune1,
+                    GetHz(HocClkModule_CPU) / 1000000);
+            }
+        }
+#endif
         if (!cpuLut.initialized || !cpuLut.lastVmin)
             return;
         for (u32 i = 0; i < LutSize; ++i) {

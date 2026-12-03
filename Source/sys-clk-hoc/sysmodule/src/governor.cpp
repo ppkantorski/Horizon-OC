@@ -36,11 +36,11 @@ namespace governor {
     // Single merged governor thread (CPU + GPU + VRR)
     Thread governorTHREAD;
 
-    void HandleGovernor(uint32_t /*targetHz*/)
+    void HandleGovernor(bool isBoost)
     {
         // If governing is globally disabled, deactivate all governors and bail.
         if (!config::GetConfigValue(HocClkConfigValue_AllowGoverning)) {
-            if (isCpuGovernorEnabled) { board::ResetToStockCpu(); }
+            if (isCpuGovernorEnabled && !isBoost) { board::ResetToStockCpu(); }
             if (isGpuGovernorEnabled) { board::ResetToStockGpu(); }
             isCpuGovernorEnabled  = false;
             isGpuGovernorEnabled  = false;
@@ -98,7 +98,9 @@ namespace governor {
         isVRREnabled         = newVrrGovernorState;
 
         // No 100ms sync sleeps needed — everything runs in one thread now.
-        if (newCpuGovernorState == false && lastCpuGovernorState == true)
+        // CPU is not reset during boost: stock there is a plain 1785 MHz (no KIP boost
+        // clock), and SetClocks leaves the CPU alone during boost, so it would stay there.
+        if (newCpuGovernorState == false && lastCpuGovernorState == true && !isBoost)
             board::ResetToStockCpu();
         if (newGpuGovernorState == false && lastGpuGovernorState == true)
             board::ResetToStockGpu();
@@ -202,8 +204,13 @@ namespace governor {
             bool cpuInBoost = false;
             {
                 Result rc = apmExtGetCurrentPerformanceConfiguration(&cpuApmMode);
-                if (R_SUCCEEDED(rc))
-                    cpuInBoost = apmExtIsBoostMode(cpuApmMode);
+                if (R_FAILED(rc)) {
+                    // APM unavailable (sleep/wake transition): skip this cycle, same as
+                    // the tick thread. Clock calls here could fail and abort the sysmodule.
+                    svcSleepThread(POLL_NS);
+                    continue;
+                }
+                cpuInBoost = apmExtIsBoostMode(cpuApmMode);
             }
 
             // Detect the falling edge of boost (first non-boost tick after boost was active).
@@ -211,6 +218,33 @@ namespace governor {
             // tick thread so it arms the debounce immediately rather than waiting up to 50 ms.
             bool cpuJustExitedBoost = (!cpuInBoost && cpuWasInBoost);
             cpuWasInBoost = cpuInBoost;
+
+#ifdef ENABLE_LOGGING
+            // Logging builds: one line a second with what the CPU governor sees and decides
+            static u64 s_traceNextNs = 0;
+            static u32 s_traceLoad = 0, s_traceDesired = 0, s_traceNew = 0, s_traceHold = 0;
+            static bool s_traceApplied = false, s_traceDebounce = false;
+            const u64 traceNowNs = armTicksToNs(armGetSystemTick());
+            if (traceNowNs >= s_traceNextNs) {
+                s_traceNextNs = traceNowNs + 1'000'000'000ULL;
+                // hw: requested CPU clock. real / soc: measured clock and SoC temp from the
+                // tick thread's last refresh
+                const u32 reqMhz  = board::GetHz(HocClkModule_CPU) / 1000000;
+                const u32 realMhz = clockManager::gContext.realFreqs[HocClkModule_CPU] / 1000000;
+                fileUtils::LogLine("[gov] cpu %s%s%s load %u desired %u new %u hw %u real %u soc %uC hold %u%s",
+                    isCpuGovernorEnabled ? "on" : "off", cpuInBoost ? " boost" : "",
+                    s_traceDebounce ? " debounce" : "", s_traceLoad, s_traceDesired / 1000000,
+                    s_traceNew / 1000000, reqMhz, realMhz,
+                    clockManager::gContext.temps[HocClkThermalSensor_SOC] / 1000, s_traceHold,
+                    s_traceApplied ? "" : " (not applied)");
+                // Only when the request was already the same one sample ago: the measured
+                // clock comes from the tick thread and can lag a fresh request.
+                static u32 s_traceLastReq = 0;
+                if (!cpuInBoost && reqMhz == s_traceLastReq && realMhz && realMhz * 100 < reqMhz * 85)
+                    board::LogCpuClockState(reqMhz, realMhz);
+                s_traceLastReq = reqMhz;
+            }
+#endif
 
             // ── Boost-exit debounce arming (early) ──────────────────────────
             // MUST happen before the isCpuGovernorEnabled scaling block below.
@@ -275,7 +309,12 @@ namespace governor {
                         u64 nowNs = armTicksToNs(armGetSystemTick());
                         bool inDebounce = (clockManager::s_boostExitDeadlineNs != 0 &&
                                            nowNs < clockManager::s_boostExitDeadlineNs);
-                        if (inDebounce) {
+#ifdef ENABLE_LOGGING
+                        s_traceDebounce = inDebounce;
+#endif
+                        // Governor switched off while this thread waited for the lock:
+                        // don't write a clock after SetClocks has taken the CPU back.
+                        if (inDebounce || !isCpuGovernorEnabled) {
                             // Hold off — reset state so there's no stale momentum
                             // when the debounce expires and scaling resumes.
                             cpuDownHoldRemaining = 0;
@@ -335,7 +374,12 @@ namespace governor {
                         if (newHz < cpuMinHz)
                             newHz = cpuMinHz;
 
-                        if ((!goingDown || (cpuDownHoldRemaining == 0)) && clockManager::IsAssignableHz(HocClkModule_CPU, newHz)) {
+                        const bool applyHz = (!goingDown || (cpuDownHoldRemaining == 0)) && clockManager::IsAssignableHz(HocClkModule_CPU, newHz);
+#ifdef ENABLE_LOGGING
+                        s_traceLoad = cpuLoad; s_traceDesired = desiredHz; s_traceNew = newHz;
+                        s_traceHold = cpuDownHoldRemaining; s_traceApplied = applyHz;
+#endif
+                        if (applyHz) {
                             board::SetHz(HocClkModule_CPU, newHz);
                             clockManager::gContext.freqs[HocClkModule_CPU] = newHz;
                             cpuLastHz = newHz;
@@ -374,7 +418,8 @@ namespace governor {
                     bool gpuBoostProtected =
                         !(bool)config::GetConfigValue(HocClkConfigValue_OverwriteBoostMode) &&
                         (cpuInBoost || gpuInDebounce);
-                    if (gpuBoostProtected) {
+                    // Governor switched off while this thread waited for the lock
+                    if (gpuBoostProtected || !isGpuGovernorEnabled) {
                         gpuDownHoldRemaining = 0;
                         gpuLastHz            = 0;
                     } else {
@@ -464,6 +509,7 @@ namespace governor {
 
                 if (!skipVrr) {
                     u8 fps = integrations::GetSaltyNXFPS();
+                    bool vrrSettle = false;
 
                     if (fps != 254) {
                         std::scoped_lock lock{clockManager::gContextMutex};
@@ -478,7 +524,8 @@ namespace governor {
                         u8 maxDisplay = targetHz ? (u8)targetHz : 60;
                         u8 minDisplay = board::GetConsoleType() == HocClkConsoleType_Aula ? 45 : 40;
 
-                        if (maxDisplay != minDisplay) {
+                        // Governor switched off while this thread waited for the lock
+                        if (isVRREnabled && maxDisplay != minDisplay) {
                             if (fps >= minDisplay && fps <= maxDisplay) {
                                 board::SetHz(HocClkModule_Display, fps);
                                 clockManager::gContext.freqs[HocClkModule_Display] = fps;
@@ -498,10 +545,15 @@ namespace governor {
                             if (++vrrTick > 50) {
                                 vrrTick = 0;
                                 board::SetHz(HocClkModule_Display, maxDisplay);
-                                svcSleepThread(50'000'000);
+                                vrrSettle = true;
                             }
                         }
                     }
+
+                    // Settle wait after the lock is released, so the tick thread
+                    // (and overlay changes) aren't blocked for 50 ms
+                    if (vrrSettle)
+                        svcSleepThread(50'000'000);
                 }
             }
 

@@ -123,4 +123,10 @@ namespace soctherm {
     void Initialize();
     void ReadSensors(TSensorTemps &temps);
 
+#ifdef ENABLE_LOGGING
+    // Logging builds: raw CPU throttle state (soctherm pulse skipper / throttle status,
+    // CAR CCLK_G burst policy and super divider)
+    void ReadCpuThrottleRegs(u32 &pskip, u32 &throt, u32 &ocIntr, u32 &burst, u32 &superDiv);
+#endif
+
 }

@@ -30,7 +30,7 @@ EXEFS_SRC	:=	exefs_src
 LIBNAMES	:=	minIni nxExt
 
 # Append "-hoc" so the sys-clk overlay detects HOC mode correctly via version string
-TARGET_VERSION	:= 2.6.1-hoc
+TARGET_VERSION	:= 2.6.1.1-hoc
 
 DEFINES	:=	-DDISABLE_IPC -DTARGET="\"$(TARGET)\"" -DTARGET_VERSION="\"$(TARGET_VERSION)\"" -DCONFIG_DIR="\"$(CONFIG_DIR)\""
 
@@ -122,6 +122,7 @@ $(BUILD): libs
 #   atmosphere/contents/$(TITLE_ID)/exefs.nsp
 #   atmosphere/contents/$(TITLE_ID)/toolbox.json
 #   atmosphere/contents/$(TITLE_ID)/flags/boot2.flag
+#   config/sys-clk/log.flag (only with ENABLE_LOGGING=1)
 #---------------------------------------------------------------------------------
 sdout: $(BUILD)
 	@echo staging $(SDOUT) ...
@@ -130,8 +131,9 @@ sdout: $(BUILD)
 	@cp $(OUTDIR)/$(TARGET).nsp $(SD_CONTENTS)/exefs.nsp
 	@cp $(TOPDIR)/toolbox.json $(SD_CONTENTS)/toolbox.json
 	@touch $(SD_CONTENTS)/flags/boot2.flag
+	@if [ "$(ENABLE_LOGGING)" = "1" ]; then mkdir -p $(SDOUT)/config/sys-clk && touch $(SDOUT)/config/sys-clk/log.flag; fi
 	@echo packing $(ZIPFILE) ...
-	@cd $(SDOUT) && zip -r -q -X ../$(ZIPFILE) atmosphere
+	@cd $(SDOUT) && zip -r -q -X ../$(ZIPFILE) atmosphere $$( [ -d config ] && echo config )
 	@echo "$(ZIPFILE) ready:"
 	@unzip -l $(ZIPFILE)
 
