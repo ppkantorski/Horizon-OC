@@ -745,9 +745,11 @@ namespace clockManager {
                         fileUtils::LogLine("[mgr] SetHz(MEM, %u) calling...", nearestHz);
                     }
                     board::SetHz((HocClkModule)module, nearestHz);
+#ifdef ENABLE_LOGGING
                     if (module == HocClkModule_MEM) {
                         fileUtils::LogLine("[mgr] SetHz(MEM, %u) returned", nearestHz);
                     }
+#endif
                     gContext.freqs[module] = nearestHz;
 
                     if (module == HocClkModule_MEM && GpuVoltDvfsSoc()
@@ -868,9 +870,11 @@ namespace clockManager {
 
             hz = config::GetOverrideHz((HocClkModule)module);
             if (hz != gContext.overrideFreqs[module]) {
+#ifdef ENABLE_LOGGING
                 if (hz) {
                     fileUtils::LogLine("[mgr] %s override change: %u.%u MHz", board::GetModuleName((HocClkModule)module, true), hz / 1000000, hz / 100000 - hz / 1000000 * 10);
                 }
+#endif
                 gContext.overrideFreqs[module] = hz;
                 hasChanged = true;
             }

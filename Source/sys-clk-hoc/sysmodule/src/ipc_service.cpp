@@ -617,10 +617,12 @@ namespace ipcService {
                     if (rc == KERNELRESULT(Cancelled)) {
                         return;
                     }
+#ifdef ENABLE_LOGGING
                     if (rc != KERNELRESULT(ConnectionClosed)) {
                         fileUtils::LogLine("[ipc] ipcServerProcess: [0x%x] %04d-%04d",
                                            rc, R_MODULE(rc), R_DESCRIPTION(rc));
                     }
+#endif
                 }
             }
         }

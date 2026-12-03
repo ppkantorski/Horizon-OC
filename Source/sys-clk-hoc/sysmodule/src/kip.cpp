@@ -114,11 +114,13 @@ namespace kip {
         marikoCpuLowVmin  = cust_get_mariko_cpu_low_vmin(&table);    // CPU RAM-OC DVFS (LUT min index)
         marikoCpuHighVmin = cust_get_mariko_cpu_high_vmin(&table);
 
+#ifdef ENABLE_LOGGING
         if (cust_get_cust_rev(&table) != HOC_CUST_REV_EXPECTED) {
             fileUtils::LogLine("[kip] WARNING: KIP cust rev %lu (kip version %lu) does not match the expected rev %u. "
                                "Only the fields at fixed offsets (<= marikoGpuUV) are used, so values stay valid.",
                 (unsigned long)cust_get_cust_rev(&table), (unsigned long)cust_get_kip_version(&table), HOC_CUST_REV_EXPECTED);
         }
+#endif
 
         fileUtils::LogLine("[kip] KIP loaded (read-only, memory-only). CustRev=%lu marikoGpuUV=%lu eristaCpuUV=%lu marikoCpuUVLow=%lu marikoCpuUVHigh=%lu tableConf=%lu",
             (unsigned long)cust_get_cust_rev(&table),

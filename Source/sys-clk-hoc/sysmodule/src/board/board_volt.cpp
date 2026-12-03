@@ -452,6 +452,7 @@ namespace board {
                 svcCloseHandle(handle);
                 handle = INVALID_HANDLE;
 
+#ifdef ENABLE_LOGGING
                 for(int i = 0; i < (int)std::size(cpuVoltTable); ++i) {
                     fileUtils::LogLine("[dvfs] cpu volt %d: %u mV", i, cpuVoltTable[i]);
                 }
@@ -467,6 +468,7 @@ namespace board {
                         gpuVoltIdx++;
                     }
                 }
+#endif
                 return;
             }
         }

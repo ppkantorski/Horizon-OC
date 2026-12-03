@@ -448,9 +448,11 @@ namespace soctherm {
     Result MapAddress(u64 &va, const u64 &physAddr) {
 #endif
         Result mapResult = QueryMemoryMapping(&va, physAddr, 0x1000);
+#ifdef ENABLE_LOGGING
         if (R_FAILED(mapResult)) {
             fileUtils::LogLine("[Soctherm] Failed to map %s! %u", name, R_DESCRIPTION(mapResult));
         }
+#endif
 
         return mapResult;
     }
