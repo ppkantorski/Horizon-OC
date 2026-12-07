@@ -30,6 +30,7 @@
 #include "board.hpp"
 #include "board_freq.hpp"
 #include "board_volt.hpp"
+#include "../file/config.hpp"
 
 namespace board {
 
@@ -139,10 +140,11 @@ namespace board {
             return 1581000000;
         } else {
             switch (table) {
-                case 1 ... 2:
-                case 4:
+                case CPU_DEFAULT_TABLE ... CPU_TBREAK_1581:
                     return 1581000000;
-                case 3:
+                case CPU_EXTREME_TABLE:
+                    return 2091000000;
+                case CPU_TBREAK_1683:
                     return 1683000000;
                 default:
                     return 1581000000;
@@ -626,7 +628,6 @@ namespace board {
         } cpuVoltData;
     }
 
-    namespace {
         inline void DataSyncBarrier() {
             __asm__ volatile("dsb sy" ::: "memory");
         }
@@ -667,14 +668,47 @@ namespace board {
         }
 
         void AdjustMinLutIndex() {
-            constexpr u32 Shift = 8;
-            constexpr u32 Mask  = 0x3F << Shift;
-            /* Index is always 0 for us. */
-            constexpr u32 MinLutIndex = 0;
+            /* Nvidia/Nintendo don't actually update the LUT to apply HF/LF Vmin. What they do instead is update the LUT indices to reflect their new vmin*/
+            u32 tbreak = board::CalculateTbreak(file::config::GetConfigValue(KipConfigValue_tableConf));
+            u32 vminMv = board::GetHz(HocClkModule_CPU) >= tbreak ? file::config::GetConfigValue(KipConfigValue_marikoCpuHighVmin) : file::config::GetConfigValue(KipConfigValue_marikoCpuLowVmin);
+
+            /* Convert vmin to a PMIC code, rounding up so we never pick a voltage below vmin. */
+            u32 targetCode = vminMv <= PmicVmin ? 0 : (vminMv - PmicVmin + (PmicStep - 1)) / PmicStep;
+
+            /* Find the LUT index holding the vmin voltage. If there is no exact
+               match, use the next entry with a higher voltage (ceiling). */
+            u32 minLutIndex = static_cast<u32>(LutSize - 1);
+            if (cpuVoltData.lut != nullptr && LutSize > 0) {
+                u32 bestIndex = static_cast<u32>(LutSize - 1);
+                u32 bestCode  = 0xFFFFFFFF;
+                bool found    = false;
+                for (u32 i = 0; i < LutSize; ++i) {
+                    const u32 code = cpuVoltData.lut[i] & 0xFF;
+                    if (code == targetCode) {
+                        bestIndex = i;
+                        found = true;
+                        break;
+                    }
+                    if (code > targetCode && code < bestCode) {
+                        bestCode  = code;
+                        bestIndex = i;
+                        found     = true;
+                    }
+                }
+                /* If no entry is >= vmin (vmin above LUT max), clamp to the last entry. */
+                minLutIndex = found ? bestIndex : static_cast<u32>(LutSize - 1);
+            }
+
+            /* Clamp to 31 to avoid overflowing the register field. */
+            if (minLutIndex > 31) {
+                minLutIndex = 31;
+            }
 
             volatile u32 *reg = reinterpret_cast<volatile u32 *>(cldvfs + CL_DVFS_OUTPUT_CFG_0);
-
-            *reg = (*reg & ~Mask) | ((MinLutIndex << Shift) & Mask);
+            ClDvfsOutputCfg cfg;
+            cfg.raw = *reg;
+            cfg.min = minLutIndex;
+            *reg = cfg.raw;
 
             static_cast<void>(*reg);
         }
@@ -686,8 +720,10 @@ namespace board {
         void RestoreCpuLut() {
             cpuVoltData.lastVmin = 0;
             VolatileCopyDwords(cpuVoltData.lut, cpuVoltData.table, LutSize);
-            RestoreMinLutIndex();
+            /* you want to do this twice to avoid any edge case with HFVmin*/
+            AdjustMinLutIndex();
             UnstuckFreqWar();
+            AdjustMinLutIndex();
         }
 
         u32 FloorLutTable(u32 *lut, u32 minCode) {
@@ -744,7 +780,7 @@ namespace board {
                 lut[i] = lut[validCount - 1];
             }
         }
-    }
+
 
     void InitializeCpuLut(bool kip) {
         if (kip) {
@@ -759,6 +795,12 @@ namespace board {
 
         cpuVoltData.initialized = true;
 
+        for (u32 i = 0; i < LutSize; i++) {
+            file::utils::LogLine("[dvfs] CPU Real LUT %d: %dmV", i, GetLutVolt(*(u32*)(cldvfs + CL_DVFS_LUT_TABLE_0 + (i * sizeof(u32)))));
+        }
+    }
+
+    void PrintCpuLut() {
         for (u32 i = 0; i < LutSize; i++) {
             file::utils::LogLine("[dvfs] CPU Real LUT %d: %dmV", i, GetLutVolt(*(u32*)(cldvfs + CL_DVFS_LUT_TABLE_0 + (i * sizeof(u32)))));
         }
@@ -843,4 +885,5 @@ namespace board {
 
         cpuVoltData.lastVmin = vmin;
     }
+
 }
