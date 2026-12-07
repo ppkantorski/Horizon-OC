@@ -240,9 +240,13 @@ namespace governor {
                     s_traceApplied ? "" : " (not applied)");
                 // Only when the request was already the same one sample ago: the measured
                 // clock comes from the tick thread and can lag a fresh request.
+                // Boost included (stuck at 2135 MHz of a 2601 MHz boost was seen). Once per episode.
                 static u32 s_traceLastReq = 0;
-                if (!cpuInBoost && reqMhz == s_traceLastReq && realMhz && realMhz * 100 < reqMhz * 85)
+                static bool s_traceLowDumped = false;
+                const bool cpuLow = reqMhz == s_traceLastReq && realMhz && realMhz * 100 < reqMhz * 85;
+                if (cpuLow && !s_traceLowDumped)
                     board::LogCpuClockState(reqMhz, realMhz);
+                s_traceLowDumped = cpuLow;
                 s_traceLastReq = reqMhz;
 
                 // GPU and RAM. new: the GPU governor's last pick this second (0 = none).

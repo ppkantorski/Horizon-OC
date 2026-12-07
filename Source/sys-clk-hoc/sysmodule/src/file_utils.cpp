@@ -202,7 +202,7 @@ namespace fileUtils {
 #endif
             g_has_initialized = true;
             LogLine("=== sys-clk " TARGET_VERSION " ===");
-            LogLine("by m4xw, natinusala, p-sam, Souldbminer, Lightos_ and Dominatorul");
+            LogLine("by ppkantorski, Souldbminer, Lightos_, and RetroNX Team");
         }
 
         return rc;

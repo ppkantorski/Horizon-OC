@@ -257,6 +257,8 @@ namespace board {
         I2c_BuckConverter_SetMvOut(&I2c_Display, mv);
     }
 
+    static u32 CpuDfllVoltageUv();   // (below, with the CPU LUT)
+
     u32 GetVoltage(HocClkVoltage voltage) {
         u32 out = 0;
         BatteryChargeInfo info;
@@ -270,8 +272,28 @@ namespace board {
                 out = I2c_BuckConverter_GetUvOut(&I2c_VDD2);
                 break;
             case HocClkVoltage_CPU:
-                if (GetSocType() == HocClkSocType_Mariko) {
+                // Mariko: from the DFLL, not the regulator. The DFLL writes the regulator over the
+                // power I2C bus, and reads of it there were seen to make the DFLL lose writes (the
+                // CPU left at ~0.9-1 V on 1020 MHz, running far above its clock). The regulator is
+                // read only while the DFLL isn't in charge.
+                if (GetSocType() == HocClkSocType_Mariko && (out = CpuDfllVoltageUv())) {
+                    // from the DFLL
+                } else if (GetSocType() == HocClkSocType_Mariko) {
                     out = I2c_BuckConverter_GetUvOut(&I2c_Mariko_CPU);
+#ifdef ENABLE_LOGGING
+                    // Logging builds: a read that came back empty (MAX77812 code 0 = 250 mV or
+                    // nothing): the power I2C bus the DFLL also writes on. One line a second at most.
+                    if (out <= 250000) {
+                        static u64 s_lastFailNs = 0;
+                        static u32 s_fails = 0;
+                        ++s_fails;
+                        const u64 nowNs = armTicksToNs(armGetSystemTick());
+                        if (nowNs - s_lastFailNs >= 1'000'000'000ULL) {
+                            fileUtils::LogLine("[i2c] CPU regulator read gave %u uV (%u failed reads so far)", out, s_fails);
+                            s_lastFailNs = nowNs;
+                        }
+                    }
+#endif
                 } else {
                     rgltrOpenSession(&s, PcvPowerDomainId_Max77621_Cpu);
                     rgltrGetVoltage(&s, &out);
@@ -910,6 +932,52 @@ namespace board {
         cpuLut.lastVmin = vmin;
     }
 
+    // Mariko: the CPU voltage the DFLL last sent to its regulator (I2C_STS.last, a LUT index),
+    // in uV. 0 when the DFLL isn't in charge (not closed loop) or the LUT isn't known.
+    static u32 CpuDfllVoltageUv() {
+        if (!cldvfs || !cpuLut.initialized)
+            return 0;
+        if ((*reinterpret_cast<volatile u32 *>(cldvfs + CL_DVFS_CTRL_0) & 0x3) != 2)
+            return 0;
+        const u32 idx = (*reinterpret_cast<volatile u32 *>(cldvfs + CL_DVFS_I2C_STS_0) >> 1) & 0x7F;
+        if (idx >= LutSize)
+            return 0;
+        return ((cpuLut.lut[idx] & 0xFF) * PmicStep + PmicVmin) * 1000;
+    }
+
+    // The CPU clock asked for again (a high one for 5 ms, then it): the DFLL takes PCV's
+    // request again, as after a LUT rewrite
+    void RequestCpuClockAgain() {
+        UnstuckFreqWar();
+    }
+
+    // The DFLL's oscillator (DVCO) against its own target: +1 more than 15% above it, -1 more
+    // than 15% below, 0 on target or not known. Only while the CPU runs from it (closed loop,
+    // and the measured clock is the DVCO through its scaler): so the CPU being slowed down
+    // elsewhere (throttling) is never taken for it.
+    // FREQ_REQ: bits 0-6 the DVCO target in 25.5 MHz (51 MHz ref / 2), bit 7 valid, bits 8-15
+    // the scaler ((s + 1) / 256). MONITOR_DATA: bits 0-15 the DVCO in 12.75 MHz (ref / 4).
+    int CpuDfllOffTarget(u32 realHz) {
+        if (!cldvfs || !realHz)
+            return 0;
+        const u32 ctrl    = *reinterpret_cast<volatile u32 *>(cldvfs + CL_DVFS_CTRL_0);
+        const u32 freqReq = *reinterpret_cast<volatile u32 *>(cldvfs + CL_DVFS_FREQ_REQ_0);
+        const u32 monitor = *reinterpret_cast<volatile u32 *>(cldvfs + CL_DVFS_MONITOR_DATA_0);
+        if ((ctrl & 0x3) != 2 || !(freqReq & 0x80))
+            return 0;   // not closed loop, or no request
+        const u64 targetHz = static_cast<u64>(freqReq & 0x7F) * 25'500'000ULL;
+        const u64 dvcoHz   = static_cast<u64>(monitor & 0xFFFF) * 12'750'000ULL;
+        if (!targetHz || dvcoHz < 200'000'000ULL || dvcoHz > 4'000'000'000ULL)
+            return 0;   // no plausible reading
+        // The CPU on the DFLL: the measured clock within 10% of the DVCO through the scaler
+        const u64 outHz = dvcoHz * (((freqReq >> 8) & 0xFF) + 1) / 256;
+        if (static_cast<u64>(realHz) * 100 < outHz * 90 || static_cast<u64>(realHz) * 100 > outHz * 110)
+            return 0;
+        if (dvcoHz * 100 > targetHz * 115) return 1;
+        if (dvcoHz * 100 < targetHz * 85)  return -1;
+        return 0;
+    }
+
 #ifdef ENABLE_LOGGING
     // Logging builds: CPU running well below the requested clock. Dump the CL-DVFS
     // state and the soctherm / CAR throttle registers to tell throttling from DFLL issues.
@@ -926,6 +994,30 @@ namespace board {
         soctherm::ReadCpuThrottleRegs(pskip, throt, ocIntr, burst, superDiv);
         fileUtils::LogLine("[dvfs] CPU %u MHz real vs %u requested: dfll ctrl 0x%x freq_req 0x%08x out_cfg 0x%08x force 0x%08x mon 0x%08x",
             realMhz, requestedMhz, ctrl, freqReq, outCfg, outForce, monitor);
+        // The voltage the DFLL last sent to the regulator (I2C_STS.last, a LUT index) against
+        // what the regulator reports: a write lost on the power I2C bus shows as the two apart
+        if (cldvfs) {
+            const u32 i2cSts  = *reinterpret_cast<volatile u32 *>(cldvfs + CL_DVFS_I2C_STS_0);
+            const u32 intrSts = *reinterpret_cast<volatile u32 *>(cldvfs + CL_DVFS_INTR_STS_0);
+            const u32 i2cCfg  = *reinterpret_cast<volatile u32 *>(cldvfs + CL_DVFS_I2C_CFG_0);
+            const u32 lastIdx = (i2cSts >> 1) & 0x7F;
+            const u32 lastMv  = cpuLut.initialized && lastIdx < LutSize
+                              ? (cpuLut.lut[lastIdx] & 0xFF) * PmicStep + PmicVmin : 0;
+            fileUtils::LogLine("[dvfs] CPU volt: dfll last sent index %u (%u mV), regulator %u mV; i2c_sts 0x%08x intr 0x%08x i2c_cfg 0x%08x",
+                lastIdx, lastMv,
+                GetSocType() == HocClkSocType_Mariko ? I2c_BuckConverter_GetUvOut(&I2c_Mariko_CPU) / 1000 : GetVoltage(HocClkVoltage_CPU) / 1000,
+                i2cSts, intrSts, i2cCfg);
+            // The rest of the DFLL set-up: tune (CPU UV), monitor mode, LUT floor / ceiling
+            const u32 tune0   = *reinterpret_cast<volatile u32 *>(cldvfs + CL_DVFS_TUNE0_0);
+            const u32 tune1   = *reinterpret_cast<volatile u32 *>(cldvfs + CL_DVFS_TUNE1_0);
+            const u32 monCtrl = *reinterpret_cast<volatile u32 *>(cldvfs + CL_DVFS_MONITOR_CTRL_0);
+            const u32 minIdx  = (outCfg >> 8) & 0x3F, maxIdx = (outCfg >> 16) & 0x3F;
+            fileUtils::LogLine("[dvfs] CPU dfll: tune 0x%08x 0x%08x mon_ctrl 0x%x lut min %u (%u mV) max %u (%u mV), floor %u mV, dvco %u MHz target %u MHz",
+                tune0, tune1, monCtrl,
+                minIdx, cpuLut.initialized && minIdx < LutSize ? (cpuLut.lut[minIdx] & 0xFF) * PmicStep + PmicVmin : 0,
+                maxIdx, cpuLut.initialized && maxIdx < LutSize ? (cpuLut.lut[maxIdx] & 0xFF) * PmicStep + PmicVmin : 0,
+                cpuLut.lastVmin, (monitor & 0xFFFF) * 1275 / 100, (freqReq & 0x7F) * 255 / 10);
+        }
         fileUtils::LogLine("[dvfs] throttle: pskip 0x%08x throt 0x%08x oc 0x%08x burst 0x%08x super_div 0x%08x",
             pskip, throt, ocIntr, burst, superDiv);
     }

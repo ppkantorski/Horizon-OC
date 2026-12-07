@@ -270,6 +270,50 @@ namespace clockManager {
         }
     }
 
+    // The CPU stuck far from the clock PCV set: its DFLL left at another voltage, so it runs
+    // faster or slower than asked (seen: 1020 MHz set, ~1.2-1.83 GHz measured after a game
+    // exit; a 2601 MHz boost stuck at 2135 MHz), until the next DVFS reset. After 3 s of it,
+    // the clock is asked for again, as that reset does, which puts the DFLL back.
+    // Above the set clock outside boost: nobody asks for that, so it counts as it is. Below it,
+    // or during boost: only when the DFLL's own oscillator is off its target too
+    // (board::CpuDfllOffTarget), so throttling (the clock slowed down elsewhere) is left alone.
+    // A changing clock, and the boost start / exit windows, start the count again.
+    void CheckCpuStuck(bool isBoost, bool settling)
+    {
+        static u64 s_sinceNs = 0;
+        static u32 s_reqHz = 0;
+        const u32 reqHz  = gContext.freqs[HocClkModule_CPU];
+        const u32 realHz = gContext.realFreqs[HocClkModule_CPU];
+        const bool high = static_cast<u64>(realHz) * 100 > static_cast<u64>(reqHz) * 115;
+        const bool low  = static_cast<u64>(realHz) * 100 < static_cast<u64>(reqHz) * 85;
+        bool stuck = false;
+        if (!settling && reqHz && realHz && reqHz == s_reqHz && (high || low)) {
+            if (high && !isBoost)
+                stuck = true;
+            else
+                stuck = board::CpuDfllOffTarget(realHz) == (high ? 1 : -1);
+        }
+        if (!stuck) {
+            s_sinceNs = 0;
+            s_reqHz = reqHz;
+            return;
+        }
+        const u64 nowNs = armTicksToNs(armGetSystemTick());
+        if (!s_sinceNs) {
+            s_sinceNs = nowNs;
+            return;
+        }
+        if (nowNs - s_sinceNs < 3'000'000'000ULL)
+            return;
+        s_sinceNs = 0;
+#ifdef ENABLE_LOGGING
+        board::LogCpuClockState(reqHz / 1000000, realHz / 1000000);   // the DFLL as it was
+#endif
+        fileUtils::LogLine("[mgr] CPU at %u MHz, %u MHz set%s: set again", realHz / 1000000, reqHz / 1000000,
+                           isBoost ? " (boost)" : "");
+        board::RequestCpuClockAgain();
+    }
+
     void HandleMiscFeatures()
     {
         // CPU RAM-OC floor still in the LUT (PCV sets the DFLL up again on wake). Every tick:
@@ -932,8 +976,16 @@ namespace clockManager {
             gContext.partLoad[loadSource] = board::GetPartLoad((HocClkPartLoad)loadSource);
         }
 
-        for (unsigned int voltageSource = 0; voltageSource < HocClkVoltage_EnumMax; voltageSource++) {
-            gContext.voltages[voltageSource] = board::GetVoltage((HocClkVoltage)voltageSource);
+        // Voltages: the regulators are on the power I2C bus, which the CPU's DFLL also writes its
+        // voltage on, and reads there can make it lose a write. So once a second rather than
+        // every tick (they are only shown and logged), and the CPU's own from the DFLL (see
+        // board::GetVoltage).
+        static std::uint64_t s_lastVoltNs = 0;
+        if (!s_lastVoltNs || ns - s_lastVoltNs >= 1'000'000'000ULL) {
+            s_lastVoltNs = ns;
+            for (unsigned int voltageSource = 0; voltageSource < HocClkVoltage_EnumMax; voltageSource++) {
+                gContext.voltages[voltageSource] = board::GetVoltage((HocClkVoltage)voltageSource);
+            }
         }
 
         if (ConfigIntervalTimeout(HocClkConfigValue_CsvWriteIntervalMs, ns, &gLastCsvWriteNs)) {
@@ -1305,6 +1357,11 @@ namespace clockManager {
                 MaintainBoostGpuOverride();
             }
         }
+
+        // CPU stuck far from its set clock (see CheckCpuStuck). Not while disabled: then the
+        // clocks are left to the system.
+        if (enabled)
+            CheckCpuStuck(isBoost, boostChanged || debounceActive || debounceJustExpired);
 
         // Publish completed context to the IPC-visible snapshot under a brief lock.
         // GetCurrentContext() only touches gContextSnapshot, so it never blocks on heavy work.
