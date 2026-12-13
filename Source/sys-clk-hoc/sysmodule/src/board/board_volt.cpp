@@ -697,15 +697,16 @@ namespace board {
         constexpr u32 MaxLutSize = 64;      // 64 with the HOC KIP's LUT patch, else 33
         constexpr u32 PmicVmin   = 250;     // MAX77812: 250 mV + 5 mV per code
         constexpr u32 PmicStep   = 5;
-        constexpr u32 OfficialLowVmin  = 620;
-        constexpr u32 OfficialHighVmin = 850;
         u32 LutSize = 33;
+        constexpr u32 NoMinIdx = 0xFF;
 
         struct {
             volatile u32 *lut = nullptr;
             u32 table[MaxLutSize] = {};     // LUT as PCV wrote it
             u32 applied[MaxLutSize] = {};   // LUT as last floored (checked after wake)
             u32 lastVmin = 0;
+            u32 ourMinIdx = NoMinIdx;       // OUTPUT_CFG.min as we last wrote it (NoMinIdx: PCV's)
+            u32 pcvMinCode = 0;             // PCV's minimum (a code of its LUT) when we wrote it
             bool initialized = false;
         } cpuLut;
 
@@ -739,38 +740,39 @@ namespace board {
             SetHz(HocClkModule_CPU, hz);
         }
 
-        // Voltage code at the LUT min index right now: the minimum PCV (or a previous
-        // rewrite) chose for the LUT that is in place. Read before the LUT is rewritten.
-        u32 CurrentMinCode() {
-            const u32 cfg = *reinterpret_cast<volatile u32 *>(cldvfs + CL_DVFS_OUTPUT_CFG_0);
-            return cpuLut.lut[(cfg >> 8) & 0x3F] & 0xFF;
+        u32 CurrentMinIndex() {
+            return (*reinterpret_cast<volatile u32 *>(cldvfs + CL_DVFS_OUTPUT_CFG_0) >> 8) & 0x3F;
         }
 
-        // PCV applies its low / high CPU vmin (below / above tbreak) as the LUT index in
-        // CL_DVFS_OUTPUT_CFG.min, not in the LUT. After a LUT rewrite the index is set again:
-        // the first entry at or above the vmin, and never below keepCode, the minimum that
-        // was in place. PCV's own switch point can differ from tbreak (Extreme table: PCV
-        // switches at 1785 MHz, tbreak is 2091), so after a wake the minimum stays where
-        // PCV put it until PCV changes it.
-        void AdjustMinLutIndex(u32 keepCode) {
-            const u32 tbreak = CalculateTbreak(config::GetConfigValue(KipConfigValue_tableConf));
-            u32 vminMv;
-            if (GetHz(HocClkModule_CPU) >= tbreak)
-                vminMv = kip::marikoCpuHighVmin ? kip::marikoCpuHighVmin : OfficialHighVmin;
-            else
-                vminMv = kip::marikoCpuLowVmin ? kip::marikoCpuLowVmin : OfficialLowVmin;
-            const u32 vminCode = vminMv <= PmicVmin ? 0 : (vminMv - PmicVmin + PmicStep - 1) / PmicStep;
-            const u32 targetCode = std::max(vminCode, keepCode);
+        // The minimum PCV wants, as a code of its own LUT. PCV applies its low / high CPU vmin
+        // as the LUT index in CL_DVFS_OUTPUT_CFG.min (not in the LUT), and always as an index of
+        // its own LUT, also while ours is in place (seen: index 10 is 735 mV in PCV's LUT, 770 mV
+        // in the floored one). So an index PCV wrote is read in PCV's LUT (cpuLut.table), and
+        // an index we wrote stands for the minimum PCV had when we wrote it.
+        // Before 2.6.1.3 the minimum kept was read from the LUT in place, so on the way back to
+        // stock RAM our own floor was kept as PCV's minimum: e.g. 620 mV (index 2 of PCV's LUT)
+        // instead of PCV's 580 mV, the CPU at 1134 MHz on 1020 set (pinned at that minimum, the
+        // DVCO runs faster); or 645 mV, with no such entry, so 655 mV. Until PCV's next switch.
+        u32 PcvMinCode() {
+            const u32 idx = CurrentMinIndex();
+            if (cpuLut.ourMinIdx != NoMinIdx && idx == cpuLut.ourMinIdx)
+                return cpuLut.pcvMinCode;
+            return cpuLut.table[idx < LutSize ? idx : LutSize - 1] & 0xFF;
+        }
 
+        // After a LUT rewrite: the LUT min index set to the first entry at or above pcvCode,
+        // PCV's minimum (a wake raises it, e.g. 805 mV), so the minimum is the one PCV wants,
+        // or the floor where that is higher. Remembered as ours (see PcvMinCode).
+        void AdjustMinLutIndex(u32 pcvCode) {
             u32 minIndex = LutSize - 1;
             u32 bestCode = 0xFFFFFFFF;
             for (u32 i = 0; i < LutSize; ++i) {
                 const u32 code = cpuLut.lut[i] & 0xFF;
-                if (code == targetCode) {
+                if (code == pcvCode) {
                     minIndex = i;
                     break;
                 }
-                if (code > targetCode && code < bestCode) {
+                if (code > pcvCode && code < bestCode) {
                     bestCode = code;
                     minIndex = i;
                 }
@@ -781,16 +783,17 @@ namespace board {
             volatile u32 *reg = reinterpret_cast<volatile u32 *>(cldvfs + CL_DVFS_OUTPUT_CFG_0);
             *reg = (*reg & ~(0x3Fu << 8)) | (minIndex << 8);   // OUTPUT_CFG.min (bits 8-13)
             static_cast<void>(*reg);
+            cpuLut.ourMinIdx = minIndex;
+            cpuLut.pcvMinCode = pcvCode;
         }
 
         void RestoreCpuLut() {
+            const u32 pcvCode = PcvMinCode();
             cpuLut.lastVmin = 0;
-            const u32 keepCode = CurrentMinCode();
             CopyLut(cpuLut.lut, cpuLut.table, LutSize);
-            // twice: the CPU clock can cross tbreak (high / low vmin) in UnstuckFreqWar
-            AdjustMinLutIndex(keepCode);
+            AdjustMinLutIndex(pcvCode);      // PCV's own index again (its LUT is back)
+            cpuLut.ourMinIdx = NoMinIdx;     // PCV's from here on
             UnstuckFreqWar();
-            AdjustMinLutIndex(keepCode);
         }
 
         u32 FloorLutTable(u32 *lut, u32 minCode) {
@@ -912,6 +915,7 @@ namespace board {
             if (cpuLut.lastVmin)
                 RestoreCpuLut();
             std::memcpy(cpuLut.applied, cpuLut.table, sizeof(cpuLut.applied));
+            cpuLut.ourMinIdx = NoMinIdx;
             cpuLut.lastVmin = vmin;
             return;
         }
@@ -924,10 +928,10 @@ namespace board {
         valid = SplitAndInterpolateDeltas(tmpLut, valid);
         PadLutTail(tmpLut, valid);
 
-        const u32 keepCode = CurrentMinCode();
+        const u32 pcvCode = PcvMinCode();
         CopyLut(cpuLut.lut, tmpLut, LutSize);
         std::memcpy(cpuLut.applied, tmpLut, sizeof(cpuLut.applied));
-        AdjustMinLutIndex(keepCode);
+        AdjustMinLutIndex(pcvCode);
         UnstuckFreqWar();
         cpuLut.lastVmin = vmin;
     }
@@ -945,9 +949,75 @@ namespace board {
         return ((cpuLut.lut[idx] & 0xFF) * PmicStep + PmicVmin) * 1000;
     }
 
-    // The CPU clock asked for again (a high one for 5 ms, then it): the DFLL takes PCV's
-    // request again, as after a LUT rewrite
+    // The DFLL writes its regulator only when its output (LUT index) changes. Pinned at the
+    // LUT min, as on a low clock that needs no more than vmin (e.g. 1785 MHz, where PCV's high
+    // vmin applies on the Extreme table), it doesn't write again, so a write lost or garbled
+    // there is never corrected: the regulator stays at an older, higher voltage, the DVCO runs
+    // fast on it, and the DFLL can't go any lower to pull it back. Seen: 760 mV sent, 900 mV on
+    // the rail, 1785 MHz set, 2120 MHz measured, for minutes, with the CPU voltage shown (from
+    // the DFLL) unchanged. Asking for a higher clock doesn't help either: the DVCO is already
+    // above that target too, so the DFLL stays at the min.
+    // Here the LUT min index is raised by one for 1 ms and put back, so the DFLL steps up and
+    // back down to the min: two new writes, the last one at the min. Only ever above the min.
+    // True when done (the DFLL in closed loop and pinned at the min).
+    static bool RewriteCpuRegulatorAtMin() {
+        if (!cldvfs || !cpuLut.initialized)
+            return false;
+        if ((*reinterpret_cast<volatile u32 *>(cldvfs + CL_DVFS_CTRL_0) & 0x3) != 2)
+            return false;   // not closed loop
+        volatile u32 *reg = reinterpret_cast<volatile u32 *>(cldvfs + CL_DVFS_OUTPUT_CFG_0);
+        const u32 cfg     = *reg;
+        const u32 minIdx  = (cfg >> 8) & 0x3F;
+        const u32 maxIdx  = (cfg >> 16) & 0x3F;
+        const u32 lastIdx = (*reinterpret_cast<volatile u32 *>(cldvfs + CL_DVFS_I2C_STS_0) >> 1) & 0x7F;
+        if (lastIdx != minIdx || minIdx >= maxIdx || minIdx + 1 >= LutSize)
+            return false;   // not pinned at the min: the DFLL still writes on its own
+
+        // Pinned at the min, the CPU also runs above its set clock when the min is above what
+        // PCV calibrated the DVCO for (the CPU RAM-OC floor on a LUT that starts lower, e.g.
+        // 620 mV floor on 580 mV: 1020 MHz set, ~1135 measured). Then the regulator is right
+        // and there is nothing to write: checked with one read of it, only here (a suspected
+        // stuck clock, at most every 3 s). A failed read (0) goes on with the write.
+        const u32 sentMv = (cpuLut.lut[minIdx] & 0xFF) * PmicStep + PmicVmin;
+        const u32 railMv = I2c_BuckConverter_GetUvOut(&I2c_Mariko_CPU) / 1000;
+        if (railMv > 250 && railMv <= sentMv + 10)
+            return true;    // the regulator has the DFLL's voltage: not a lost write
+
+        constexpr u32 MinMask = 0x3Fu << 8;   // OUTPUT_CFG.min (bits 8-13)
+        *reg = (cfg & ~MinMask) | ((minIdx + 1) << 8);
+        static_cast<void>(*reg);
+        svcSleepThread(1'000'000);
+
+        // The min put back, unless PCV wrote OUTPUT_CFG in the meantime (a clock change): then
+        // PCV's value stays
+        const u32 now = *reg;
+        if ((now & ~MinMask) == (cfg & ~MinMask) && ((now >> 8) & 0x3F) == minIdx + 1) {
+            *reg = (now & ~MinMask) | (minIdx << 8);
+            static_cast<void>(*reg);
+        }
+        svcSleepThread(1'000'000);
+
+        fileUtils::LogLine("[dvfs] CPU regulator written again: DFLL at LUT min %u (%u mV)", minIdx,
+            (cpuLut.lut[minIdx] & 0xFF) * PmicStep + PmicVmin);
+        return true;
+    }
+
+    // Mariko: the DFLL in closed loop with its last regulator write at the LUT min index.
+    bool CpuDfllAtLutMin() {
+        if (!cldvfs || !cpuLut.initialized)
+            return false;
+        if ((*reinterpret_cast<volatile u32 *>(cldvfs + CL_DVFS_CTRL_0) & 0x3) != 2)
+            return false;
+        const u32 lastIdx = (*reinterpret_cast<volatile u32 *>(cldvfs + CL_DVFS_I2C_STS_0) >> 1) & 0x7F;
+        return lastIdx == CurrentMinIndex();
+    }
+
+    // The CPU clock stuck away from its set clock. DFLL pinned at the LUT min: the regulator
+    // written again (above). Otherwise the clock is asked for again (a high one for 5 ms, then
+    // it): the DFLL takes PCV's request again, as after a LUT rewrite.
     void RequestCpuClockAgain() {
+        if (RewriteCpuRegulatorAtMin())
+            return;
         UnstuckFreqWar();
     }
 
@@ -1023,6 +1093,69 @@ namespace board {
     }
 #endif
 
+    // CPU clock above its set clock while the floor holds the DFLL at a raised minimum.
+    // For a clock below what the DVCO (the DFLL's oscillator) does at the minimum voltage,
+    // PCV runs the DVCO at its target and skips cycles to bring the output down: FREQ_REQ
+    // scale, output = DVCO * (scale + 1) / 256. PCV works the scale out for the DVCO at its
+    // own minimum. With the floor the DFLL sits at a higher minimum, the DVCO runs faster
+    // there, and so does the CPU (seen: 580 mV LUT, 620 mV floor, 1020 MHz set, ~1135 MHz).
+    // Here the scale is lowered so the output is the clock PCV asked for, only while the DFLL
+    // is pinned at a minimum the floor raised. Only ever lower than PCV's scale: a lower clock
+    // at the same voltage. The DFLL's control loop follows the DVCO target, which is never
+    // changed, so the voltage is untouched. PCV's scale is put back when that no longer holds,
+    // and PCV writes its own on every clock change, which is taken as the new base.
+    // A few MMIO reads a tick; a write only when the scale moves by 5 or more (~2%: the DVCO
+    // reading is in 12.75 MHz steps).
+    static void TrimCpuDfllScale() {
+        static u32 s_written  = 0;      // FREQ_REQ as we last wrote it (0: PCV's in place)
+        static u32 s_pcvScale = 0xFF;   // the scale PCV wrote
+        if (!cldvfs || !cpuLut.initialized)
+            return;
+        if (!cpuLut.lastVmin && !s_written)
+            return;                     // no floor and nothing of ours in place: not touched
+        const u32 ctrl = *reinterpret_cast<volatile u32 *>(cldvfs + CL_DVFS_CTRL_0);
+        if ((ctrl & 0x3) != 2)
+            return;                     // not closed loop: PCV sets FREQ_REQ again on closing it
+
+        volatile u32 *freqReqReg = reinterpret_cast<volatile u32 *>(cldvfs + CL_DVFS_FREQ_REQ_0);
+        const u32 freqReq = *freqReqReg;
+        const u32 scale   = (freqReq >> 8) & 0xFF;
+        if (freqReq != s_written) {     // PCV wrote it (a clock change) or we never did
+            s_written  = 0;
+            s_pcvScale = scale;
+        }
+
+        u32 want = s_pcvScale;
+        const u32 monCtrl = *reinterpret_cast<volatile u32 *>(cldvfs + CL_DVFS_MONITOR_CTRL_0);
+        if (cpuLut.lastVmin && (freqReq & 0x80) && (monCtrl & 0x7) == 6) {
+            const u32 minIdx  = CurrentMinIndex();
+            const u32 lastIdx = (*reinterpret_cast<volatile u32 *>(cldvfs + CL_DVFS_I2C_STS_0) >> 1) & 0x7F;
+            if (lastIdx == minIdx && minIdx < LutSize && (cpuLut.lut[minIdx] & 0xFF) > PcvMinCode()) {
+                const u32 monitor = *reinterpret_cast<volatile u32 *>(cldvfs + CL_DVFS_MONITOR_DATA_0);
+                const u64 dvcoHz  = static_cast<u64>(monitor & 0xFFFF) * 12'750'000ULL;
+                const u64 reqHz   = static_cast<u64>(freqReq & 0x7F) * 25'500'000ULL * (s_pcvScale + 1) / 256;
+                if (reqHz && dvcoHz > reqHz && dvcoHz < 4'000'000'000ULL) {
+                    const u64 steps = reqHz * 256 / dvcoHz;   // scale + 1
+                    want = std::min<u32>(steps ? static_cast<u32>(steps - 1) : 0, s_pcvScale);
+                }
+            }
+        }
+
+        if (want == scale)
+            return;
+        const u32 diff = want > scale ? want - scale : scale - want;
+        if (want != s_pcvScale && diff < 5)
+            return;
+        const u32 newReq = (freqReq & ~(0xFFu << 8)) | (want << 8);
+        if (*freqReqReg != freqReq)
+            return;                     // PCV wrote it meanwhile: its value stays
+        *freqReqReg = newReq;
+        static_cast<void>(*freqReqReg);
+        s_written = want == s_pcvScale ? 0 : newReq;
+        fileUtils::LogLine("[dvfs] CPU DFLL scale %u -> %u (PCV's %u), DVCO target %u MHz, floor %u mV",
+            scale, want, s_pcvScale, (freqReq & 0x7F) * 255 / 10, cpuLut.lastVmin);
+    }
+
     // A floored LUT is rewritten by PCV when the DFLL is set up again (wake): applied again.
     void CheckCpuMinVolt() {
 #ifdef ENABLE_LOGGING
@@ -1049,11 +1182,15 @@ namespace board {
             }
         }
 #endif
+        // Every tick: the CPU clock kept at its set clock under the floor (no-op without one)
+        TrimCpuDfllScale();
+
         if (!cpuLut.initialized || !cpuLut.lastVmin)
             return;
         for (u32 i = 0; i < LutSize; ++i) {
             if (cpuLut.lut[i] != cpuLut.applied[i]) {
                 fileUtils::LogLine("[dvfs] CPU LUT reset by PCV, CPU vmin %u mV applied again", cpuLut.lastVmin);
+                cpuLut.ourMinIdx = NoMinIdx;   // PCV set the DFLL up again: the index is its own
                 ApplyCpuMinVolt(cpuLut.lastVmin, true);
                 return;
             }

@@ -56,6 +56,7 @@ namespace board {
     void ApplyCpuMinVolt(u32 vmin, bool force);
     void CheckCpuMinVolt();
     void RequestCpuClockAgain();
+    bool CpuDfllAtLutMin();
     int  CpuDfllOffTarget(u32 realHz);
 #ifdef ENABLE_LOGGING
     void LogCpuClockState(u32 requestedMhz, u32 realMhz);

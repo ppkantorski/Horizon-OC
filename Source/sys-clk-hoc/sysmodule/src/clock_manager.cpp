@@ -278,6 +278,9 @@ namespace clockManager {
     // or during boost: only when the DFLL's own oscillator is off its target too
     // (board::CpuDfllOffTarget), so throttling (the clock slowed down elsewhere) is left alone.
     // A changing clock, and the boost start / exit windows, start the count again.
+    // Above the set clock with the DFLL pinned at its LUT min, the regulator missed the DFLL's
+    // last write and asking for the clock again can't fix it: board::RequestCpuClockAgain
+    // makes the DFLL write the regulator again instead.
     void CheckCpuStuck(bool isBoost, bool settling)
     {
         static u64 s_sinceNs = 0;
@@ -286,9 +289,16 @@ namespace clockManager {
         const u32 realHz = gContext.realFreqs[HocClkModule_CPU];
         const bool high = static_cast<u64>(realHz) * 100 > static_cast<u64>(reqHz) * 115;
         const bool low  = static_cast<u64>(realHz) * 100 < static_cast<u64>(reqHz) * 85;
+        // A lost regulator write at the LUT min can be a single LUT step (e.g. 775 instead of
+        // 760 mV): only ~4% fast (seen: 1785 MHz set, ~1860 measured, for minutes). With the
+        // DFLL pinned at its min, 3% above counts too. RequestCpuClockAgain reads the regulator
+        // before doing anything, so a clock that is a little high for another reason costs one
+        // read every 3 s and nothing else.
+        const bool slightlyHigh = !high && !isBoost &&
+            static_cast<u64>(realHz) * 100 > static_cast<u64>(reqHz) * 103 && board::CpuDfllAtLutMin();
         bool stuck = false;
-        if (!settling && reqHz && realHz && reqHz == s_reqHz && (high || low)) {
-            if (high && !isBoost)
+        if (!settling && reqHz && realHz && reqHz == s_reqHz && (high || low || slightlyHigh)) {
+            if ((high || slightlyHigh) && !isBoost)
                 stuck = true;
             else
                 stuck = board::CpuDfllOffTarget(realHz) == (high ? 1 : -1);
